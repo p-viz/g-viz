@@ -34,6 +34,7 @@ struct GeometryComputeBuffers {
 struct BakedShapeDraw {
     slot: u32,
     additive: bool,
+    textured: bool,
     num_inst: u32,
     sides: u32,
     border: bool,
@@ -67,6 +68,10 @@ pub struct MilkDropEffect {
     /// Generator attribution aligned with `geom_draw_calls` (which custom
     /// wave/shape/builtin produced each draw) — drives the GPU draw plan.
     geom_draw_sources: Vec<GeomDrawSource>,
+    /// Feedback texture+sampler bind group for the geometry pipelines
+    /// (textured shape fills sample it); refreshed on every rebind.
+    geom_tex_bind_group: Arc<Mutex<Option<wgpu::BindGroup>>>,
+    geom_tex_bgl: Option<wgpu::BindGroupLayout>,
     geom_pipelines: Option<Arc<GeometryPipelines>>,
     decay_factor: f32,
     border_vertex_buffer: Option<Arc<wgpu::Buffer>>,
@@ -472,6 +477,8 @@ impl MilkDropEffect {
             geom_vertex_buffer: None,
             geom_draw_calls: Vec::new(),
             geom_draw_sources: Vec::new(),
+            geom_tex_bind_group: Arc::new(Mutex::new(None)),
+            geom_tex_bgl: None,
             geom_pipelines: None,
             decay_factor: 1.0,
             border_vertex_buffer: None,
@@ -614,6 +621,21 @@ impl MilkDropEffect {
 
     pub fn noise_textures(&self) -> &Option<NoiseTextures> {
         &self.noise_textures
+    }
+
+    /// Handle to the geometry feedback-texture bind group (textured fills).
+    pub fn geom_tex_bind_group(&self) -> Arc<Mutex<Option<wgpu::BindGroup>>> {
+        Arc::clone(&self.geom_tex_bind_group)
+    }
+
+    /// Layout used by the geometry feedback-texture bind group.
+    pub fn geom_tex_bgl(&self) -> Option<&wgpu::BindGroupLayout> {
+        self.geom_tex_bgl.as_ref()
+    }
+
+    /// Mutable handle for the rebind path.
+    pub fn geom_tex_bind_group_handle(&self) -> Arc<Mutex<Option<wgpu::BindGroup>>> {
+        Arc::clone(&self.geom_tex_bind_group)
     }
 
     /// Name of the texture-pack texture this preset references, if any.
@@ -1168,7 +1190,7 @@ impl VisualEffect for MilkDropEffect {
             // kernel overwrites exactly the planned ranges.
             let geom_vertex_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{} Geometry Vertex Buffer", self.name)),
-                size: 65536 * 6 * 4,
+                size: 65536 * 8 * 4,
                 usage: wgpu::BufferUsages::VERTEX
                     | wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST,
@@ -1311,9 +1333,14 @@ impl VisualEffect for MilkDropEffect {
                         .math_engine
                         .get_param_float(&format!("shapecode_{s}_additive"), 0.0)
                         != 0.0;
+                    let textured = self
+                        .math_engine
+                        .get_param_float(&format!("shapecode_{s}_textured"), 0.0)
+                        != 0.0;
                     self.baked_shapes.push(BakedShapeDraw {
                         slot: s,
                         additive,
+                        textured,
                         num_inst,
                         sides,
                         border,
@@ -1408,7 +1435,8 @@ impl VisualEffect for MilkDropEffect {
             let dummy_geom = vec![
                 GeometryVertex {
                     position: [0.0, 0.0],
-                    color: [0.0, 0.0, 0.0, 0.0]
+                    color: [0.0, 0.0, 0.0, 0.0],
+                    uv: [0.0, 0.0]
                 };
                 65536
             ];
@@ -1421,10 +1449,9 @@ impl VisualEffect for MilkDropEffect {
             )));
         }
 
-        self.geom_pipelines = Some(Arc::new(GeometryPipelines::new(
-            device,
-            config.texture_format,
-        )));
+        let (geom_pipes, geom_tex_bgl) = GeometryPipelines::new(device, config.texture_format);
+        self.geom_tex_bgl = Some(geom_tex_bgl);
+        self.geom_pipelines = Some(Arc::new(geom_pipes));
 
         let dummy_border = vec![0.0f32; 288];
         self.border_vertex_buffer = Some(Arc::new(device.create_buffer_init(
@@ -1507,6 +1534,33 @@ impl VisualEffect for MilkDropEffect {
         ));
         let sampler = pipeline::create_linear_sampler(device);
         self.sampler = Some(sampler);
+
+        // Bind the geometry texture group with a placeholder view; it is
+        // refreshed with the real feedback view on every rebind (before any
+        // frame renders).
+        {
+            let bgl = self.geom_tex_bgl.as_ref().expect("geom tex bgl");
+            let dummy_view = bind_group::dummy_view_helper(&self.dummy_texture);
+            let sampler = self.sampler.as_ref().expect("sampler set in init()");
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("{} Geom Tex BG", self.name)),
+                layout: bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&dummy_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 24,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            });
+            *self
+                .geom_tex_bind_group
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(group);
+        }
 
         // Phase 5: detect which texture-pack texture (if any) this preset
         // references from its warp/comp source. We allocate the GPU texture
@@ -1682,6 +1736,7 @@ impl VisualEffect for MilkDropEffect {
                         .as_ref()
                         .expect("geom_vertex_buffer set in init()")
                         .clone(),
+                    geom_tex_bind_group: self.geom_tex_bind_group(),
                 }),
             };
 
@@ -2034,10 +2089,11 @@ impl VisualEffect for MilkDropEffect {
                 let fill = sh.sides * 3;
                 let strip = if sh.border { (sh.sides + 1) * 2 } else { 0 };
                 let total = fill + strip + u32::from(sh.border && sh.thick) * strip;
-                let fill_pipeline = if sh.additive {
-                    "shape_fill_additive"
-                } else {
-                    "shape_fill"
+                let fill_pipeline = match (sh.textured, sh.additive) {
+                    (true, true) => "shape_fill_textured_additive",
+                    (true, false) => "shape_fill_textured",
+                    (false, true) => "shape_fill_additive",
+                    (false, false) => "shape_fill",
                 };
                 let border_pipeline = if sh.additive {
                     "border_additive"
@@ -2250,7 +2306,9 @@ impl VisualEffect for MilkDropEffect {
         _audio_view_isf_wave: &wgpu::TextureView,
     ) {
         self.bind_groups_dirty = true;
-        crate::vis::dynamic_effect::recreate_milkdrop_bind_groups(self, device, audio_view);
+        // No fresh feedback view in this callback — the geometry texture
+        // group keeps its previous view; bind_textures refreshes it.
+        crate::vis::dynamic_effect::recreate_milkdrop_bind_groups(self, device, audio_view, None);
     }
 
     fn bind_textures(
@@ -2259,10 +2317,15 @@ impl VisualEffect for MilkDropEffect {
         audio_view: &wgpu::TextureView,
         _audio_view_isf_fft: &wgpu::TextureView,
         _audio_view_isf_wave: &wgpu::TextureView,
-        _feedback_view: &wgpu::TextureView,
+        feedback_view: &wgpu::TextureView,
         _intermediate_view: &wgpu::TextureView,
     ) {
-        crate::vis::dynamic_effect::recreate_milkdrop_bind_groups(self, device, audio_view);
+        crate::vis::dynamic_effect::recreate_milkdrop_bind_groups(
+            self,
+            device,
+            audio_view,
+            Some(feedback_view),
+        );
         self.bind_groups_dirty = false;
     }
 

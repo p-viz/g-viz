@@ -49,6 +49,9 @@ pub struct MilkDropGeometryDraw {
     pub geom_draw_calls: Arc<Mutex<Vec<DynamicDrawCall>>>,
     pub geom_pipelines: Arc<GeometryPipelines>,
     pub geom_vertex_buffer: Arc<wgpu::Buffer>,
+    /// Feedback texture+sampler group for (textured) shape fills; shared
+    /// with the effect so rebinds refresh it in place.
+    pub geom_tex_bind_group: Arc<Mutex<Option<wgpu::BindGroup>>>,
 }
 
 impl RenderGraphDraw for MilkDropGeometryDraw {
@@ -60,6 +63,10 @@ impl RenderGraphDraw for MilkDropGeometryDraw {
         if draw_calls.is_empty() {
             return;
         }
+        let tex_group = self
+            .geom_tex_bind_group
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
         pass.set_vertex_buffer(0, self.geom_vertex_buffer.slice(..));
 
@@ -70,6 +77,10 @@ impl RenderGraphDraw for MilkDropGeometryDraw {
             let pipeline = match draw.pipeline_type.as_str() {
                 "shape_fill" => Some(&self.geom_pipelines.shape_fill_pipeline),
                 "shape_fill_additive" => Some(&self.geom_pipelines.shape_fill_additive_pipeline),
+                "shape_fill_textured" => Some(&self.geom_pipelines.shape_fill_textured_pipeline),
+                "shape_fill_textured_additive" => {
+                    Some(&self.geom_pipelines.shape_fill_textured_additive_pipeline)
+                }
                 "line" => Some(&self.geom_pipelines.line_pipeline),
                 "line_additive" => Some(&self.geom_pipelines.line_additive_pipeline),
                 "point" => Some(&self.geom_pipelines.point_pipeline),
@@ -79,6 +90,10 @@ impl RenderGraphDraw for MilkDropGeometryDraw {
                 _ => None,
             };
             if let Some(pipe) = pipeline {
+                // Every geometry pipeline shares the feedback-texture layout.
+                if let Some(bg) = tex_group.as_ref() {
+                    pass.set_bind_group(0, bg, &[]);
+                }
                 pass.set_pipeline(pipe);
                 pass.draw(
                     draw.vertex_offset..(draw.vertex_offset + draw.vertex_count),
@@ -746,11 +761,13 @@ pub fn recreate_isf_bind_groups(
     }
 }
 
-/// Recreate bind groups for MilkDrop render graph nodes.
+/// Recreate bind groups for MilkDrop render graph nodes. `feedback_view`
+/// refreshes the geometry pipelines' texture group when provided.
 pub fn recreate_milkdrop_bind_groups(
     effect: &mut MilkDropEffect,
     device: &wgpu::Device,
     audio_view: &wgpu::TextureView,
+    feedback_view: Option<&wgpu::TextureView>,
 ) {
     let dummy_view = effect
         .dummy_texture()
@@ -770,6 +787,28 @@ pub fn recreate_milkdrop_bind_groups(
         .storage_buffer()
         .expect("storage_buffer set in init()");
     let md_buf = effect.milkdrop_uniform_buffer();
+
+    // Geometry pipelines' feedback-texture group (textured shape fills).
+    if let (Some(tex_bgl), Some(feedback_view)) = (effect.geom_tex_bgl(), feedback_view) {
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Geom Tex BG (rebind)"),
+            layout: tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(feedback_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 24,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        *effect
+            .geom_tex_bind_group_handle()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(group);
+    }
 
     let noise_lq = effect.noise_textures().as_ref().map(|nt| &nt.lq.1);
     let noise_mq = effect.noise_textures().as_ref().map(|nt| &nt.mq.1);

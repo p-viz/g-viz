@@ -162,7 +162,7 @@ impl VisualEffect for EqualiserBarsEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::{RenderConfig, TransitionSpeed};
+    use crate::renderer::RenderConfig;
 
     #[test]
     fn test_equaliser_bars_name() {
@@ -214,7 +214,7 @@ mod tests {
             grid_width: 10,
             grid_height: 10,
             texture_format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            transition_speed: TransitionSpeed::Standard,
+            transition_speed: crate::renderer::TransitionSpeed::Standard,
             grid_refresh_rate: 60,
             enable_profiling: false,
         };
