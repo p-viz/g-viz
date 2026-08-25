@@ -1,0 +1,21 @@
+[package]
+name = "gviz-viz"
+description = "g-viz visualization core: effects, FFT features, contract render graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Graphics
+wgpu = { workspace = true }
+bytemuck = { workspace = true }
+rand = { workspace = true }
+rustfft = { workspace = true }
+
+# Shell (Stage trait)
+gviz-shell = { workspace = true }
+
+[dev-dependencies]
+pollster = "0.4"

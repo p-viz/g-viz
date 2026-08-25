@@ -1,0 +1,31 @@
+[package]
+name = "gviz-shell"
+description = "g-viz application shell: windowing, wgpu rendering, ImGui overlay, config, logging"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Serialization (config persistence)
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Error handling
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+# Logging facade
+log = { workspace = true }
+
+# Windowing / input
+sdl3 = { workspace = true }
+
+# Graphics
+wgpu = { workspace = true }
+
+# Dear ImGui
+dear-imgui-rs = { workspace = true }
+dear-imgui-sdl3 = { workspace = true }
+dear-imgui-wgpu = { workspace = true }

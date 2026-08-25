@@ -1,0 +1,337 @@
+//! Application orchestrator (adapted from rWSIUI's port of VSIUI
+//! `src/core/application.*`).
+//!
+//! Owns every subsystem and enforces strict init/shutdown ordering.
+//! Field declaration order equals drop order — graphics/UI objects are
+//! listed before the SDL window they reference.
+//!
+//! g-viz differences from the foundation app: no tray/audio-chime/gamepad
+//! demo subsystems, a pluggable [`Stage`] painting fullscreen scene content,
+//! and per-frame UI delegated to an application-provided closure that
+//! reports [`UiActions`].
+
+use crate::config::Config;
+use crate::logger;
+use crate::renderer::Renderer;
+use crate::stage::Stage;
+use crate::task_queue::TaskQueue;
+use crate::ui;
+use crate::vsync::{PresentMode, pace_plan};
+use crate::window as win;
+use dear_imgui_rs::{Context, Ui};
+use dear_imgui_sdl3::Sdl3PlatformBackend;
+use dear_imgui_wgpu::WgpuRenderer;
+use sdl3::event::{Event, WindowEvent};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const WINDOW_TITLE: &str = "g-viz";
+
+/// Actions the UI layer requests back from the shell each frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UiActions {
+    /// Exit the main loop.
+    pub quit: bool,
+    /// Switch VSync mode (`0: FIFO, 1: Mailbox, 2: Immediate`).
+    pub vsync_mode: Option<i32>,
+}
+
+/// UI drawing callback: receives the ImGui frame UI, delta seconds and the
+/// display refresh rate (best-effort), and returns requested actions.
+pub type DrawUiFn = Box<dyn FnMut(&Ui, f32, f32) -> UiActions>;
+
+/// Factory creating the visualization stage once GPU resources exist.
+///
+/// Receives cloned device/queue handles, the swapchain format and the initial
+/// surface size in physical pixels.
+pub type StageFactory<S> = Box<
+    dyn FnOnce(wgpu::Device, wgpu::Queue, wgpu::TextureFormat, (u32, u32)) -> anyhow::Result<S>,
+>;
+
+pub struct Application<S: Stage> {
+    // --- dropped first (reference the window via raw handles) ---
+    renderer: Option<Renderer>,
+    imgui: Option<Context>,
+    platform: Option<Sdl3PlatformBackend>,
+    wgpu_renderer: Option<WgpuRenderer>,
+
+    // --- pure-Rust subsystems ---
+    stage: S,
+    task_queue: Option<TaskQueue>,
+    config: Config,
+    config_path: PathBuf,
+
+    // loop bookkeeping
+    last_frame: Instant,
+    pixel_size: (u32, u32),
+
+    // application-provided hooks
+    draw_ui: DrawUiFn,
+
+    // --- dropped last ---
+    window: Option<sdl3::video::Window>,
+    _video: sdl3::VideoSubsystem,
+    _sdl: sdl3::Sdl,
+}
+
+impl<S: Stage> Application<S> {
+    /// Ordered initialization: Config → SDL → Window → Renderer → Stage →
+    /// UI → Show.
+    ///
+    /// The window stays hidden until rendering is ready (anti-flash).
+    pub fn new(stage_factory: StageFactory<S>, draw_ui: DrawUiFn) -> Result<Self, anyhow::Error> {
+        logger::init();
+        logger::info("Application: Bootstrapping shell infrastructure");
+
+        let task_queue = TaskQueue::new();
+
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let config_path = exe_dir.join("gviz.json");
+        let config = Config::load(&config_path).unwrap_or_else(|e| {
+            logger::warning(format!("Config load failed ({e}); using defaults"));
+            Config::default()
+        });
+
+        let sdl = sdl3::init()?;
+        let video = sdl.video()?;
+
+        // HiDPI-aware hidden window (anti-flash pattern).
+        let scale = win::primary_content_scale(&video);
+        let mut window = win::create_window(&video, WINDOW_TITLE, scale)?;
+        window.set_position(
+            sdl3::video::WindowPos::Centered,
+            sdl3::video::WindowPos::Centered,
+        );
+
+        // Renderer + surface configuration from persisted VSync preference.
+        let mut renderer = Renderer::new(&window)?;
+        renderer.set_present_mode(PresentMode::from_config(config.vsync_mode));
+        let format = renderer.format();
+        let size = renderer.size();
+
+        // Visualization stage gets GPU resources before first frame.
+        let stage = stage_factory(
+            renderer.device_clone(),
+            renderer.queue_clone(),
+            format,
+            size,
+        )?;
+
+        // Dear ImGui (platform + wgpu renderer backends).
+        // SAFETY: `window` outlives the platform backend by field drop order.
+        #[allow(unsafe_op_in_unsafe_fn)]
+        let imgui_ctx = || -> Result<(Context, Sdl3PlatformBackend, WgpuRenderer), ui::UiError> {
+            let mut ctx = ui::create_context(scale);
+            let platform = unsafe { ui::init_platform(&mut ctx, &window) }?;
+            let wgpu_renderer = ui::init_renderer(
+                renderer.device_clone(),
+                renderer.queue_clone(),
+                format,
+                &mut ctx,
+            )?;
+            Ok((ctx, platform, wgpu_renderer))
+        }();
+        let (imgui, platform, wgpu_renderer) = imgui_ctx?;
+
+        // Show only after rendering is ready (no flash).
+        window.show();
+
+        logger::info("Application: Shell initialized");
+
+        Ok(Self {
+            renderer: Some(renderer),
+            imgui: Some(imgui),
+            platform: Some(platform),
+            wgpu_renderer: Some(wgpu_renderer),
+            stage,
+            task_queue: Some(task_queue),
+            config,
+            config_path,
+            last_frame: Instant::now(),
+            pixel_size: size,
+            draw_ui,
+            window: Some(window),
+            _video: video,
+            _sdl: sdl,
+        })
+    }
+
+    /// Main loop: poll events → skip when occluded → resize → update →
+    /// render → pace.
+    pub fn run(&mut self) -> Result<(), anyhow::Error> {
+        self.last_frame = Instant::now();
+        let mut pump = self._sdl.event_pump()?;
+
+        loop {
+            // ---- Events -------------------------------------------------
+            for event in pump.poll_iter() {
+                if let (Some(platform), Some(imgui)) = (self.platform.as_mut(), self.imgui.as_mut())
+                {
+                    ui::process_event(platform, imgui, &event)?;
+                }
+
+                if let Event::Quit { .. } = event {
+                    return Ok(());
+                }
+                if let Event::Window {
+                    win_event: WindowEvent::CloseRequested,
+                    ..
+                } = event
+                {
+                    return Ok(());
+                }
+            }
+
+            // ---- Skip rendering while minimized/hidden ------------------
+            {
+                let window = self.window.as_ref().expect("window alive during run");
+                if window.is_minimized() || Self::hidden(window) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            }
+
+            // ---- Resize handling ----------------------------------------
+            {
+                let size = self
+                    .window
+                    .as_ref()
+                    .expect("window alive during run")
+                    .size_in_pixels();
+                if size != self.pixel_size && size.0 > 0 && size.1 > 0 {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.resize(size.0, size.1);
+                    }
+                    self.stage.resize(size.0, size.1);
+                    self.pixel_size = size;
+                }
+            }
+
+            // ---- Frame ---------------------------------------------------
+            let delta = self.last_frame.elapsed();
+            self.stage.update(delta.as_secs_f32());
+            self.render_frame(delta)?;
+
+            // ---- VRR/target-FPS pacing ------------------------------------
+            if self.config.target_fps > 0 {
+                let target_ns = 1_000_000_000u64 / self.config.target_fps as u64;
+                let elapsed_ns = self.last_frame.elapsed().as_nanos() as u64;
+                match pace_plan(elapsed_ns, target_ns) {
+                    crate::vsync::Pace::Sleep(ns) => {
+                        std::thread::sleep(Duration::from_nanos(ns));
+                    }
+                    crate::vsync::Pace::Spin(_) => {
+                        while (self.last_frame.elapsed().as_nanos() as u64) < target_ns {
+                            std::thread::yield_now();
+                        }
+                    }
+                    crate::vsync::Pace::Done => {}
+                }
+            }
+            self.last_frame = Instant::now();
+        }
+    }
+
+    fn render_frame(&mut self, delta: Duration) -> Result<(), anyhow::Error> {
+        // Refresh rate for UI display (best-effort).
+        let refresh_hz = self
+            ._video
+            .get_primary_display()
+            .and_then(|d| d.get_mode())
+            .map(|m| m.refresh_rate)
+            .unwrap_or(0.0);
+
+        // Split field borrows once: `pending` ties to `imgui` only; the
+        // frame closure needs `wgpu_renderer` and `stage`.
+        let this = &mut *self;
+        let Application {
+            renderer,
+            imgui,
+            platform,
+            wgpu_renderer,
+            stage,
+            task_queue,
+            config,
+            config_path,
+            draw_ui,
+            ..
+        } = this;
+
+        let renderer = renderer.as_mut().expect("renderer alive during run");
+
+        let mut pending = None;
+        if let (Some(platform), Some(imgui), Some(wr)) =
+            (platform.as_mut(), imgui.as_mut(), wgpu_renderer.as_ref())
+        {
+            let frame_ui = ui::begin_frame(platform, imgui, delta.as_secs_f32())?;
+            let actions = draw_ui(frame_ui, delta.as_secs_f32(), refresh_hz);
+
+            if actions.quit {
+                return Ok(());
+            }
+
+            // Live VSync switch + persist settings off the render thread.
+            if let Some(mode) = actions.vsync_mode {
+                config.vsync_mode = mode;
+                renderer.set_present_mode(PresentMode::from_config(mode));
+                if let Some(queue) = task_queue.as_ref() {
+                    let snapshot = *config;
+                    let path = config_path.clone();
+                    let _ = queue.spawn(move || {
+                        if let Err(e) = snapshot.save(&path) {
+                            logger::error(format!("Failed to save config: {e}"));
+                        }
+                    });
+                }
+            }
+
+            pending = Some(ui::finish_frame(imgui, wr)?);
+        }
+
+        let wgpu_renderer_mut = wgpu_renderer.as_mut();
+        let pending = pending.take();
+        renderer.render_frame(
+            |encoder, view| stage.render_scene(encoder, view),
+            move |texture, pass| {
+                if let (Some(wr), Some(pending)) = (wgpu_renderer_mut, pending) {
+                    let extent = dear_imgui_wgpu::FramebufferExtent::from_texture(texture);
+                    wr.render(pending, pass, extent)?;
+                }
+                Ok::<(), ui::UiError>(())
+            },
+        )?;
+        Ok(())
+    }
+
+    fn hidden(window: &sdl3::video::Window) -> bool {
+        let flags = window.window_flags();
+        (flags.0 & sdl3::sys::video::SDL_WINDOW_HIDDEN.0) != 0
+    }
+
+    /// Explicit ordered teardown: workers → ImGui(renderer→platform→ctx) →
+    /// renderer(stage dropped with it) → window → SDL.
+    pub fn shutdown(mut self) {
+        logger::info("Application: Tearing down shell sub-components");
+        if let (Some(wgpu_renderer), Some(platform), Some(imgui)) = (
+            self.wgpu_renderer.take(),
+            self.platform.take(),
+            self.imgui.as_mut(),
+        ) && let Err(e) = ui::shutdown(wgpu_renderer, platform, imgui)
+        {
+            logger::error(format!("ImGui shutdown error: {e}"));
+        }
+        if let Some(renderer) = self.renderer.take() {
+            renderer.shutdown();
+        }
+        if let Some(queue) = self.task_queue.as_mut() {
+            queue.shutdown();
+        }
+        // stage drops with self after GPU teardown.
+        drop(self.stage);
+        // window/_video/_sdl drop here, in that order.
+        drop(self.window.take());
+    }
+}

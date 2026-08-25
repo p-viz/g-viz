@@ -1,0 +1,33 @@
+/// GPU bind group binding indices shared across renderer and vis layers.
+///
+/// These constants must match the WGSL preamble strings in
+/// `src/shaders/transpile.rs` (WGSL_ICANAL_PREAMBLE) and
+/// `src/shaders/milkdrop.rs` (generate_milkdrop_preamble).
+///
+/// Uniform buffer (ShaderUniforms / MilkDrop Q uniforms).
+pub const BINDING_UNIFORM: u32 = 0;
+/// Storage buffer (feedback / read-write data).
+pub const BINDING_STORAGE: u32 = 1;
+/// ISF uniform buffer (optional, at binding 2).
+pub const BINDING_ISF_UNIFORM: u32 = 2;
+/// Feedback / intermediate texture view.
+pub const BINDING_FEEDBACK: u32 = 3;
+/// Global sampler used for all texture reads.
+pub const BINDING_SAMPLER: u32 = 24;
+/// MilkDrop Q uniforms storage buffer (optional, at binding 25).
+pub const BINDING_MILKDROP_Q: u32 = 25;
+/// MilkDrop composite hue uniform buffer (optional, at binding 26).
+pub const BINDING_HUE: u32 = 26;
+
+/// Base binding index for iChannel textures. iChannel `n` texture is at `BINDING_ICHANNEL_BASE + n * 2`.
+pub const BINDING_ICHANNEL_BASE: u32 = 4;
+
+/// Texture binding for iChannel `n`.
+pub const fn ichannel_texture(n: u32) -> u32 {
+    BINDING_ICHANNEL_BASE + n * 2
+}
+
+/// Sampler binding for iChannel `n`.
+pub const fn ichannel_sampler(n: u32) -> u32 {
+    BINDING_ICHANNEL_BASE + n * 2 + 1
+}

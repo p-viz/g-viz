@@ -1,0 +1,23 @@
+[package]
+name = "gviz"
+description = "g-viz — desktop GUI audio visualizer (p-viz ecosystem)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "gviz"
+path = "src/main.rs"
+
+[dependencies]
+# Shell + visualization core
+gviz-shell = { workspace = true }
+gviz-viz = { workspace = true }
+
+# Dear ImGui (Ui type for the overlay closure)
+dear-imgui-rs = { workspace = true }
+
+# Error handling at the main boundary
+anyhow = { workspace = true }
