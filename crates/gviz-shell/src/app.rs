@@ -239,27 +239,33 @@ impl<S: Stage> Application<S> {
             }
 
             // ---- Frame ---------------------------------------------------
+            // Measure the FULL previous frame (render + present + pacing),
+            // then open the new frame window immediately: resetting at the
+            // loop tail would exclude all real work from `delta`, freezing
+            // shader time.
             let delta = self.last_frame.elapsed();
+            self.last_frame = Instant::now();
             self.stage.update(delta.as_secs_f32());
             self.render_frame(delta)?;
 
             // ---- VRR/target-FPS pacing ------------------------------------
             if self.config.target_fps > 0 {
                 let target_ns = 1_000_000_000u64 / self.config.target_fps as u64;
-                let elapsed_ns = self.last_frame.elapsed().as_nanos() as u64;
-                match pace_plan(elapsed_ns, target_ns) {
-                    crate::vsync::Pace::Sleep(ns) => {
-                        std::thread::sleep(Duration::from_nanos(ns));
-                    }
-                    crate::vsync::Pace::Spin(_) => {
-                        while (self.last_frame.elapsed().as_nanos() as u64) < target_ns {
-                            std::thread::yield_now();
+                let spent_ns = self.last_frame.elapsed().as_nanos() as u64;
+                if let Some(remaining) = target_ns.checked_sub(spent_ns) {
+                    match pace_plan(remaining, target_ns) {
+                        crate::vsync::Pace::Sleep(ns) => {
+                            std::thread::sleep(Duration::from_nanos(ns));
                         }
+                        crate::vsync::Pace::Spin(_) => {
+                            while (self.last_frame.elapsed().as_nanos() as u64) < target_ns {
+                                std::thread::yield_now();
+                            }
+                        }
+                        crate::vsync::Pace::Done => {}
                     }
-                    crate::vsync::Pace::Done => {}
                 }
             }
-            self.last_frame = Instant::now();
         }
     }
 
@@ -331,7 +337,7 @@ impl<S: Stage> Application<S> {
         let wgpu_renderer_mut = wgpu_renderer.as_mut();
         let pending = pending.take();
         renderer.render_frame(
-            |encoder, view| stage.render_scene(encoder, view),
+            |encoder, texture| stage.render_scene(encoder, texture),
             move |texture, pass| {
                 if let (Some(wr), Some(pending)) = (wgpu_renderer_mut, pending) {
                     let extent = dear_imgui_wgpu::FramebufferExtent::from_texture(texture);

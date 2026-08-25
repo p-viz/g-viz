@@ -92,7 +92,9 @@ impl Renderer {
         let (width, height) = window.size_in_pixels();
 
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // COPY_DST: the viz stage composites into an offscreen scene
+            // target and copies it here (same format, same size).
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
@@ -161,13 +163,14 @@ impl Renderer {
 
     /// Acquire a frame, compose scene then overlay, and present.
     ///
-    /// `scene` records the visualizer's render passes against the acquired
-    /// frame's view and reports whether it fully covered the target. When it
-    /// did, the overlay pass loads; otherwise it clears to the background
-    /// color first. Errors from `overlay` abort the frame and propagate.
+    /// `scene` records the visualizer's render passes (typically compositing
+    /// into `texture` via a copy from an offscreen target) and reports
+    /// whether it fully covered the target. When it did, the overlay pass
+    /// loads; otherwise it clears to the background color first. Errors from
+    /// `overlay` abort the frame and propagate.
     pub fn render_frame<E>(
         &mut self,
-        scene: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> bool,
+        scene: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture) -> bool,
         overlay: impl FnOnce(&wgpu::Texture, &mut wgpu::RenderPass<'_>) -> Result<(), E>,
     ) -> Result<FrameOutcome, E> {
         let frame = match self.surface.get_current_texture() {
@@ -198,7 +201,7 @@ impl Renderer {
     fn render_into_and_present<E>(
         &mut self,
         frame: wgpu::SurfaceTexture,
-        scene: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> bool,
+        scene: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture) -> bool,
         overlay: impl FnOnce(&wgpu::Texture, &mut wgpu::RenderPass<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         let texture = &frame.texture;
@@ -210,7 +213,7 @@ impl Renderer {
             });
 
         // Scene first: the visualizer owns its passes (clears/feedback).
-        let scene_covered = scene(&mut encoder, &view);
+        let scene_covered = scene(&mut encoder, texture);
 
         // Overlay second: ImGui draws over the scene output.
         {

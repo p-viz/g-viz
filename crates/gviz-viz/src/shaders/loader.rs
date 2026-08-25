@@ -525,7 +525,9 @@ pub fn load_shader_as_effect(
                 // (T_VIZ_GPU_PER_FRAME=1); the CPU engine remains the
                 // geometry/wave/shape authority either way. Generated before
                 // `params` moves into the MathEngine.
-                // P3: geometry compute module for custom shapes (same flag).
+                // P3: geometry compute module for custom shapes + custom
+                // waves (same flag). Wave audio (binding 33) is uploaded per
+                // frame from the FFT snapshot when the module is active.
                 {
                     let mut shape_programs: [Option<String>; 4] = [None, None, None, None];
                     for (i, eqs) in preset.custom_shape_per_frame_eqs.iter().enumerate() {
@@ -533,7 +535,22 @@ pub fn load_shader_as_effect(
                             shape_programs[i] = Some(eqs.join("\n"));
                         }
                     }
-                    match l_viz::render_milkdrop_geometry_wgsl(&shape_programs, &params) {
+                    let mut wave_programs: [Option<l_viz::WavePrograms>; 4] = Default::default();
+                    for (i, slot) in wave_programs.iter_mut().enumerate() {
+                        let pf = preset.custom_wave_per_frame_eqs[i].join("\n");
+                        let pp = preset.custom_wave_per_point_eqs[i].join("\n");
+                        if !pf.is_empty() || !pp.is_empty() {
+                            *slot = Some(l_viz::WavePrograms {
+                                per_frame: pf,
+                                per_point: pp,
+                            });
+                        }
+                    }
+                    match l_viz::render_milkdrop_geometry_wgsl(
+                        &shape_programs,
+                        &wave_programs,
+                        &params,
+                    ) {
                         Ok(info) if !info.wgsl.is_empty() => {
                             shader_source.cached_geometry_wgsl = Some(info.wgsl.clone());
                             shader_source.cached_geometry_state_slots = info.state_slots;

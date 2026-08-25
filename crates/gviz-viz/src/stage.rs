@@ -11,7 +11,9 @@ use crate::analysis::AudioAnalyzer;
 use crate::audio::AudioEngine;
 use crate::engine::state::TransientState;
 use crate::fft::features::AudioFeatures;
-use crate::renderer::RenderConfig;
+use crate::renderer::{
+    AudioTexture, RenderConfig, RenderTexture, create_audio_texture, create_render_texture,
+};
 use crate::shaders::ShaderFormat;
 use crate::shaders::loader::discover_shaders_with_check;
 use crate::vis::effect_registry::{EffectRegistry, PresetSource};
@@ -21,6 +23,10 @@ use gviz_shell::stage::Stage;
 use notify::RecommendedWatcher;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Process-wide test hook set by the host binary (`--auto-switch <secs>`).
+/// Stage reads this at construction; keeps the viz crate free of env parsing.
+pub static AUTO_SWITCH_SECS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 
 /// Audio source currently driving the visualization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,6 +107,13 @@ pub struct VizStage {
     analyzer: AudioAnalyzer,
     features: AudioFeatures,
     fallback: EqualiserBarsEffect,
+    /// Final composite destination; copied to the swapchain each frame.
+    scene_target: RenderTexture,
+    feedback_target: RenderTexture,
+    intermediate_target: RenderTexture,
+    audio_texture: AudioTexture,
+    audio_texture_isf_fft: AudioTexture,
+    audio_texture_isf_wave: AudioTexture,
     preset_dir: PathBuf,
     dev_mode: bool,
     registry: Arc<Mutex<Option<EffectRegistry>>>,
@@ -111,6 +124,11 @@ pub struct VizStage {
     last_error_logged: Option<String>,
     /// Frames since the published preset-name list was refreshed.
     frames_since_name_refresh: u32,
+    /// Test hook: when GVIZ_AUTO_SWITCH_SECS is set, advance one preset
+    /// every N seconds (headless smoke-testing of the full preset set).
+    auto_switch_secs: Option<f32>,
+    auto_switch_accum: f32,
+    frame_count: u64,
     links: StageLinks,
 }
 
@@ -143,6 +161,14 @@ impl VizStage {
         // Always-initialized fallback used while a preset compiles or fails.
         let mut fallback = EqualiserBarsEffect::new();
         fallback.init(&device, &render_config);
+
+        // Offscreen targets + audio textures (t-viz GpuRenderer parity).
+        let scene_target = create_render_texture(&device, &render_config);
+        let feedback_target = create_render_texture(&device, &render_config);
+        let intermediate_target = create_render_texture(&device, &render_config);
+        let audio_texture = create_audio_texture(&device);
+        let audio_texture_isf_fft = create_audio_texture(&device);
+        let audio_texture_isf_wave = create_audio_texture(&device);
 
         let transient: Arc<Mutex<TransientState>> = Arc::new(Mutex::new(TransientState::default()));
         let registry = Arc::new(Mutex::new(Some(Self::build_registry(preset_dir, dev_mode))));
@@ -185,6 +211,12 @@ impl VizStage {
             analyzer: AudioAnalyzer::new(sensitivity),
             features: AudioFeatures::default(),
             fallback,
+            scene_target,
+            feedback_target,
+            intermediate_target,
+            audio_texture,
+            audio_texture_isf_fft,
+            audio_texture_isf_wave,
             preset_dir: preset_dir.to_path_buf(),
             dev_mode,
             registry,
@@ -193,6 +225,9 @@ impl VizStage {
             _watcher: watcher,
             last_error_logged: None,
             frames_since_name_refresh: 0,
+            auto_switch_secs: Self::env_auto_switch_secs(),
+            auto_switch_accum: 0.0,
+            frame_count: 0,
             links,
         };
 
@@ -203,6 +238,10 @@ impl VizStage {
         gviz_shell::logger::info(format!(
             "VizStage: '{name}' ready at {}x{} ({format:?}); {count} presets registered",
             stage.width, stage.height
+        ));
+        gviz_shell::logger::info(format!(
+            "VizStage: auto-switch armed = {:?}",
+            stage.auto_switch_secs
         ));
         stage.prefetch_neighbors();
         stage
@@ -326,6 +365,33 @@ impl VizStage {
         }
     }
 
+    /// Test-hook resolution: host apps may set a process-wide override.
+    fn env_auto_switch_secs() -> Option<f32> {
+        AUTO_SWITCH_SECS.get().copied()
+    }
+
+    /// Test hook: cycle presets on an interval when enabled.
+    fn tick_auto_switch(&mut self, delta: f32) {
+        let Some(secs) = self.auto_switch_secs else {
+            return;
+        };
+        self.auto_switch_accum += delta;
+        if self.auto_switch_accum < secs {
+            return;
+        }
+        self.auto_switch_accum = 0.0;
+        let (len, current) = self.registry_owned(|reg| (reg.len(), reg.active_index()));
+        if len < 2 {
+            return;
+        }
+        let target = (current + 1) % len;
+        gviz_shell::logger::info(format!(
+            "Auto-switch: preset {current} '{}' -> {target}",
+            self.registry_owned(|reg| reg.active_name().to_string())
+        ));
+        self.apply_activation(target);
+    }
+
     /// Apply pending UI preset commands.
     fn consume_commands(&mut self) {
         let (dir, set) = {
@@ -350,14 +416,40 @@ impl VizStage {
             }
         }
     }
+    /// Resolve the active effect reference (compile-on-demand) or `None` on
+    /// failure. The registry lock guard must be held by the caller.
+    fn resolve_effect<'a>(
+        guard: &'a mut Option<EffectRegistry>,
+        device: &wgpu::Device,
+        config: &RenderConfig,
+    ) -> Option<&'a mut Box<dyn VisualEffect>> {
+        let reg = guard.as_mut()?;
+        let idx = reg.active_index();
+        let name = reg.presets[idx % reg.presets.len()].name.clone();
+        match reg.get_or_compile_effect(idx, device, config) {
+            Ok(effect) => Some(effect),
+            Err(e) => {
+                gviz_shell::logger::error(format!("Preset '{name}' failed: {e}"));
+                None
+            }
+        }
+    }
 }
 
 impl Stage for VizStage {
     fn update(&mut self, delta: f32) {
         self.time += delta;
         self.last_delta = delta;
+        self.frame_count += 1;
+        if self.frame_count % 300 == 1 {
+            gviz_shell::logger::debug(format!(
+                "VizStage: frame {} dt={:.6} t={:.3} accum={:.2}",
+                self.frame_count, delta, self.time, self.auto_switch_accum
+            ));
+        }
         self.sync_settings();
         self.consume_commands();
+        self.tick_auto_switch(delta);
 
         {
             let mut engine = self
@@ -422,64 +514,131 @@ impl Stage for VizStage {
                 status.last_error = state.last_hot_reload_error.clone();
             }
         }
-
-        // Update the active effect; on compile failure log once and fall
-        // back to Equaliser Bars so the screen never goes blank.
-        {
-            let config = self.render_config();
-            let device = Arc::clone(&self.device);
-            let mut guard = self.registry.lock().expect("registry mutex poisoned");
-            let mut use_fallback = guard.as_mut().is_none();
-            if let Some(reg) = guard.as_mut() {
-                let idx = reg.active_index();
-                match reg.get_or_compile_effect(idx, &device, &config) {
-                    Ok(effect) => effect.update(
-                        &self.queue,
-                        &self.features,
-                        self.time,
-                        delta,
-                        (self.width, self.height),
-                    ),
-                    Err(e) => {
-                        let name = &reg.presets[idx % reg.presets.len()].name;
-                        if self.last_error_logged.as_deref() != Some(e.as_str()) {
-                            gviz_shell::logger::error(format!("Preset '{name}' failed: {e}"));
-                            self.last_error_logged = Some(e);
-                        }
-                        use_fallback = true;
-                    }
-                }
-            }
-            drop(guard);
-            if use_fallback {
-                self.fallback.update(
-                    &self.queue,
-                    &self.features,
-                    self.time,
-                    delta,
-                    (self.width, self.height),
-                );
-            }
-        }
     }
 
     fn render_scene(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        swapchain_target: &wgpu::Texture,
     ) -> bool {
+        // ---- Multi-pass determination + feedback ping-pong (t-viz parity).
         let config = self.render_config();
         let device = Arc::clone(&self.device);
-        let mut guard = self.registry.lock().expect("registry mutex poisoned");
-        if let Some(reg) = guard.as_mut() {
-            let idx = reg.active_index();
-            if let Ok(effect) = reg.get_or_compile_effect(idx, &device, &config) {
-                effect.render(encoder, view, None, None);
-                return true;
+        let use_multi_pass = {
+            let mut guard = self.registry.lock().expect("registry mutex poisoned");
+            Self::resolve_effect(&mut guard, &device, &config)
+                .map(|effect| effect.is_multi_pass())
+                .unwrap_or(false)
+        };
+        if !use_multi_pass {
+            std::mem::swap(&mut self.scene_target, &mut self.feedback_target);
+        }
+
+        // ---- Audio texture uploads (bins choice per active preset family).
+        let is_milkdrop = {
+            let mut guard = self.registry.lock().expect("registry mutex poisoned");
+            Self::resolve_effect(&mut guard, &device, &config)
+                .map(|effect| effect.is_milkdrop())
+                .unwrap_or(false)
+        };
+        let (bins_l, bins_r) = if is_milkdrop {
+            (
+                &self.features.milkdrop_bins_l,
+                &self.features.milkdrop_bins_r,
+            )
+        } else {
+            (&self.features.linear_bins_l, &self.features.linear_bins_r)
+        };
+        self.audio_texture.write_combined_data(
+            &self.queue,
+            bins_l,
+            bins_r,
+            &self.features.waveform,
+        );
+        self.audio_texture_isf_fft
+            .write_isf_fft_data(&self.queue, bins_l, bins_r);
+        self.audio_texture_isf_wave.write_isf_wave_data(
+            &self.queue,
+            &self.features.waveform_l,
+            &self.features.waveform_r,
+        );
+
+        // ---- Update → bind → render into the scene target.
+        {
+            let at_view = &self.audio_texture.view;
+            let at_fft_view = &self.audio_texture_isf_fft.view;
+            let at_wave_view = &self.audio_texture_isf_wave.view;
+
+            let mut guard = self.registry.lock().expect("registry mutex poisoned");
+            match Self::resolve_effect(&mut guard, &device, &config) {
+                Some(effect) => {
+                    effect.update(
+                        &self.queue,
+                        &self.features,
+                        self.time,
+                        self.last_delta,
+                        (self.width, self.height),
+                    );
+                    effect.bind_textures(
+                        &self.device,
+                        at_view,
+                        at_fft_view,
+                        at_wave_view,
+                        &self.feedback_target.view,
+                        &self.intermediate_target.view,
+                    );
+                    if let Some(graph) = effect.render_graph() {
+                        let external_textures = [("audio".to_string(), at_view)];
+                        graph.execute_with_callback(
+                            encoder,
+                            &self.scene_target.view,
+                            &external_textures,
+                            &self.features,
+                            |enc: &mut wgpu::CommandEncoder, node_name: &str| {
+                                if node_name == "Composite Pass" && effect.is_milkdrop() {
+                                    effect.render_blurs(enc, &self.device);
+                                }
+                            },
+                        );
+                    } else {
+                        effect.render(
+                            encoder,
+                            &self.scene_target.view,
+                            Some(&self.intermediate_target.view),
+                            Some(&self.feedback_target.view),
+                        );
+                    }
+                }
+                None => {
+                    self.fallback.update(
+                        &self.queue,
+                        &self.features,
+                        self.time,
+                        self.last_delta,
+                        (self.width, self.height),
+                    );
+                    self.fallback
+                        .render(encoder, &self.scene_target.view, None, None);
+                }
             }
         }
-        drop(guard);
-        self.fallback.render(encoder, view, None, None);
+
+        // ---- Multi-pass feedback rotation after render (t-viz parity).
+        if use_multi_pass {
+            std::mem::swap(&mut self.feedback_target, &mut self.intermediate_target);
+        }
+
+        // ---- Composite: same-format, same-size copy into the swapchain.
+        encoder.copy_texture_to_texture(
+            self.scene_target.texture.as_image_copy(),
+            swapchain_target.as_image_copy(),
+            wgpu::Extent3d {
+                width: self.width.min(swapchain_target.width()),
+                height: self.height.min(swapchain_target.height()),
+                depth_or_array_layers: 1,
+            },
+        );
+
         true
     }
 
@@ -488,11 +647,15 @@ impl Stage for VizStage {
         self.height = height.max(1);
 
         // Update the shared render config (hot-reload compiles pick it up)
-        // and rebuild the registry: cached effects own old-size textures.
+        // and rebuild the registry + offscreen targets: cached effects and
+        // scene/feedback/intermediate textures own old-size resources.
         let config = self.render_config();
         if let Ok(mut cfg) = self.render_cfg_shared.lock() {
             *cfg = config.clone();
         }
+        self.scene_target = create_render_texture(&self.device, &config);
+        self.feedback_target = create_render_texture(&self.device, &config);
+        self.intermediate_target = create_render_texture(&self.device, &config);
         self.fallback.init(&self.device, &config);
         *self.registry.lock().expect("registry mutex poisoned") =
             Some(Self::build_registry(&self.preset_dir, self.dev_mode));

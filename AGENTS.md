@@ -42,9 +42,22 @@ origin).
 - **Shell/viz boundary:** `gviz-shell` depends only on wgpu/sdl3/imgui. It
   drives a generic `Stage` trait (`stage.rs`) — no shader or audio types may
   leak into it. `gviz-viz` implements `Stage` via `VizStage`.
-- **Frame composition:** scene passes record first against the swapchain view;
-  the overlay pass loads when the scene reports coverage. Effects must fully
-  cover the target or report `false`.
+- **Frame composition:** the stage renders effects into an offscreen scene
+  target, then same-format-copies it into the swapchain texture (surface is
+  configured with `COPY_DST`). The overlay pass loads when the scene reports
+  coverage. Effects must fully cover the target or report `false`.
+- **Delta timing:** `last_frame` resets immediately AFTER measuring delta at
+  the top of the loop — never at the loop tail. Resetting late excludes all
+  render work from delta and freezes shader time (this shipped once; don't
+  regress it). Effects receive dt via `Stage::update`, and update+bind+render
+  run inside `render_scene` in t-viz's exact order.
+- **Dynamic-effect plumbing:** per frame the stage uploads three audio
+  textures (combined/ISF-FFT/ISF-wave; bins choice depends on
+  `effect.is_milkdrop()`), calls `bind_textures(...)` with feedback +
+  intermediate views, then renders via `render_graph()` (with MilkDrop blur
+  callback on "Composite Pass") or direct `render(...)`. Feedback ping-pong:
+  swap scene↔feedback pre-render for single-pass; swap feedback↔intermediate
+  post-render for multi-pass (t-viz GpuRenderer parity).
 - **Lift & adapt from t-viz:** keep lifted files' module paths identical to
   t-viz (`crate::fft::features`, `crate::renderer::*`, `crate::vis::*`) so
   future re-lifts are diff-friendly. Note any divergence in the module doc.
@@ -100,3 +113,11 @@ origin).
 - Retro formats (MOD/XM/S3M/IT/SID) land with the retro phase.
 - `dev_mode` is read at startup only; live watcher toggle deferred.
 - Seek slider commits on release; drag-scrubbing refinement deferred.
+
+## Test hooks
+
+- `--auto-switch <secs>` (bin arg): cycles presets every N seconds for
+  headless verification of the whole preset set. Logs
+  `Auto-switch: preset N 'name' -> M` per hop.
+- Frame heartbeat at Debug level every ~300 frames (`dt=` / `t=`) — enable
+  the Debug filter in the log console when diagnosing timing.

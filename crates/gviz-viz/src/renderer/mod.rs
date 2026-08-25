@@ -1,19 +1,22 @@
 //! GPU rendering layer (lifted from t-viz).
 //!
-//! The headless/readback pieces (`gpu.rs`, `texture.rs`) are not part of the
-//! GUI spike: g-viz renders effects directly against a shell-provided
-//! surface view. They rejoin in the audio phase.
+//! g-viz renders effects into an offscreen scene target that is copied to
+//! the swapchain (same format, same size — a pure GPU copy), mirroring the
+//! t-viz render-target flow minus the readback/terminal tail.
 
 pub mod bindings;
-pub mod f16;
 pub mod pipeline;
 pub mod render_graph;
+pub mod texture;
 pub mod uniform;
 
 pub use render_graph::{
     CompositeGridDraw, FullscreenQuadDraw, NodeInput, PassLoadOp, RenderGraph, RenderGraphDraw,
     RenderGraphNode,
 };
+pub use texture::AudioTexture;
+pub use texture::RenderTexture;
+pub use texture::{create_audio_texture, create_render_texture};
 pub use uniform::ShaderUniforms;
 pub use uniform::{TransitionUniforms, set_rand_frame_seed};
 

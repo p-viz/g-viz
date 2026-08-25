@@ -11,7 +11,8 @@ use crate::fft::features::AudioFeatures;
 pub use isf::{IsfField, IsfMetadata, IsfParam, transpile_isf};
 
 pub use l_viz::milkdrop_engine::{
-    DynamicDrawCall, EngineAudio, GeometryVertex, MathEngine, VertexContext, WarpVertex,
+    DynamicDrawCall, EngineAudio, GeomDrawSource, GeometryVertex, MathEngine, VertexContext,
+    WarpVertex,
 };
 
 /// Convert the app's FFT feature snapshot into the host-agnostic audio DTO
@@ -81,7 +82,8 @@ pub struct ShaderSource {
     pub cached_per_pixel_wgsl: Option<String>,
     /// P1 per-frame compute module (flag-gated; see RENDER-CONTRACT 2.1).
     pub cached_per_frame_wgsl: Option<String>,
-    /// P3 geometry compute module + required shape_state slots.
+    /// P3 geometry compute module + required state slots (shape region
+    /// followed by wave region when waves are emitted).
     pub cached_geometry_wgsl: Option<String>,
     pub cached_geometry_state_slots: u32,
 }

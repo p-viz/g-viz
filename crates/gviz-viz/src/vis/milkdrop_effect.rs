@@ -5,7 +5,9 @@ use crate::renderer::{
     CompositeGridDraw, FullscreenQuadDraw, NodeInput, PassLoadOp, RenderConfig, RenderGraph,
     RenderGraphNode, ShaderUniforms,
 };
-use crate::shaders::{DynamicDrawCall, EngineAudio, GeometryVertex, MathEngine, WarpVertex};
+use crate::shaders::{
+    DynamicDrawCall, EngineAudio, GeomDrawSource, GeometryVertex, MathEngine, WarpVertex,
+};
 use crate::vis::dynamic_effect::{
     MilkDropBorderDraw, MilkDropDecayDraw, MilkDropGeometryDraw, MilkDropVideoEchoDraw,
     MilkDropWarpDraw, NoiseTextures,
@@ -19,11 +21,14 @@ use wgpu::util::DeviceExt;
 
 /// GPU-side buffers for the P3 geometry compute pass.
 struct GeometryComputeBuffers {
-    /// Ownership handle; the live GPU reference is held by the bind group.
+    /// Owned here so the GPU vertex stream outlives init(); all access goes
+    /// through the bind group.
     #[allow(dead_code)]
     geom: wgpu::Buffer,
     plan: wgpu::Buffer,
     consts: wgpu::Buffer,
+    /// Host-uploaded audio ([bins_l][bins_r][wave_l][wave_r], binding 33).
+    wave_data: wgpu::Buffer,
 }
 
 pub struct MilkDropEffect {
@@ -40,6 +45,9 @@ pub struct MilkDropEffect {
     mesh_vertex_count: u32,
     geom_vertex_buffer: Option<Arc<wgpu::Buffer>>,
     geom_draw_calls: Vec<DynamicDrawCall>,
+    /// Generator attribution aligned with `geom_draw_calls` (which custom
+    /// wave/shape/builtin produced each draw) — drives the GPU draw plan.
+    geom_draw_sources: Vec<GeomDrawSource>,
     geom_pipelines: Option<Arc<GeometryPipelines>>,
     decay_factor: f32,
     border_vertex_buffer: Option<Arc<wgpu::Buffer>>,
@@ -87,7 +95,8 @@ pub struct MilkDropEffect {
     per_frame_compute_wgsl: Option<String>,
     per_frame_compute_pipeline: Option<wgpu::ComputePipeline>,
     per_frame_bind_group: Option<wgpu::BindGroup>,
-    /// P3 geometry compute module + required state slots.
+    /// P3 geometry compute module + required state slots (shape region
+    /// followed by wave region when waves are emitted).
     geometry_compute_wgsl: Option<(String, u32)>,
     geometry_pipeline: Option<wgpu::ComputePipeline>,
     geometry_bind_group: Option<wgpu::BindGroup>,
@@ -102,8 +111,15 @@ impl MilkDropEffect {
     /// exact CPU emission order, as `[slot, inst, base_vertex, vert_count]`
     /// quads preceded by an entry count header. Shape slots are resolved by
     /// scanning `shapecode_N_enabled` in slot order against the running
-    /// instance cursor.
-    fn build_geometry_plan(&self, geom_draw_calls: &[DynamicDrawCall]) -> Vec<u32> {
+    /// instance cursor; custom-wave draws map to slots 4..8 via their
+    /// `GeomDrawSource`, deduplicated (the CPU emits a duplicate range for
+    /// thick outlines — the GPU computes the vertices once and the render
+    /// graph still draws the range twice).
+    fn build_geometry_plan(
+        &self,
+        geom_draw_calls: &[DynamicDrawCall],
+        geom_draw_sources: &[GeomDrawSource],
+    ) -> Vec<u32> {
         let mut plan: Vec<u32> = Vec::with_capacity(1 + geom_draw_calls.len() * 4);
         // (enabled?, num_inst) per slot — resolve slot for each fill group.
         let slot_iter: Vec<(bool, u32)> = (0..4)
@@ -156,6 +172,23 @@ impl MilkDropEffect {
             cursor_inst += 1;
             i = j;
         }
+
+        // Custom-wave entries (slots 4..8): one per distinct wave draw range.
+        let mut last_wave_entry: Option<(u32, u32, u32)> = None;
+        for (dc, source) in geom_draw_calls.iter().zip(geom_draw_sources) {
+            let GeomDrawSource::Wave(w) = source else {
+                continue;
+            };
+            let key = (4u32 + *w as u32, dc.vertex_offset, dc.vertex_count);
+            if last_wave_entry != Some(key) {
+                plan.push(key.0);
+                plan.push(0); // instance — waves are single-instance
+                plan.push(dc.vertex_offset);
+                plan.push(dc.vertex_count);
+                plan[0] += 1;
+                last_wave_entry = Some(key);
+            }
+        }
         plan
     }
 
@@ -182,6 +215,7 @@ impl MilkDropEffect {
             mesh_vertex_count: 0,
             geom_vertex_buffer: None,
             geom_draw_calls: Vec::new(),
+            geom_draw_sources: Vec::new(),
             geom_pipelines: None,
             decay_factor: 1.0,
             border_vertex_buffer: None,
@@ -230,8 +264,8 @@ impl MilkDropEffect {
     }
 
     /// Attach the P3 geometry compute module (generated at load time).
-    /// `state_slots` sizes the persistent shape-state buffer. Call before
-    /// `init()`.
+    /// `state_slots` sizes the persistent state buffer (shape blocks first,
+    /// wave blocks appended). Call before `init()`.
     pub fn set_geometry_compute_wgsl(&mut self, wgsl: String, state_slots: u32) {
         self.geometry_compute_wgsl = Some((wgsl, state_slots));
     }
@@ -255,7 +289,7 @@ impl MilkDropEffect {
     pub fn geometry_wgsl_source(&self) -> Option<&str> {
         self.geometry_compute_wgsl
             .as_ref()
-            .map(|(wgsl, _)| wgsl.as_str())
+            .map(|(wgsl, ..)| wgsl.as_str())
     }
     /// Whether the P1 per-frame compute pipeline was created for this
     /// effect (requires per-frame equations + `T_VIZ_GPU_PER_FRAME` enabled
@@ -839,9 +873,10 @@ impl VisualEffect for MilkDropEffect {
             tracing::info!("preset '{}': GPU per-frame compute active", self.name);
         }
 
-        // P3 geometry compute path (same flag). Writes the shape portion of
-        // the vertex stream into a GPU-side f32 buffer using the CPU draw
-        // plan; persistent shape state lives in its own storage buffer.
+        // P3 geometry compute path (same flag). Writes the shape + custom
+        // wave portions of the vertex stream into a GPU-side f32 buffer
+        // using the CPU draw plan; persistent shape/wave state lives in a
+        // single storage buffer, and wave audio is uploaded per frame.
         if Self::gpu_per_frame_enabled()
             && let (Some((wgsl, state_slots)), Some(ubo), Some(q_buf)) = (
                 self.geometry_compute_wgsl.clone(),
@@ -873,9 +908,16 @@ impl VisualEffect for MilkDropEffect {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            // wave_data layout (f32 x 2048): [bins_l][bins_r][wave_l][wave_r]
+            let wave_data_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("{} Wave Data", self.name)),
+                size: 2048 * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(&format!("{} Geometry Compute BGL", self.name)),
-                entries: &[0u32, 25, 27, 28, 29, 30, 31, 32]
+                entries: &[0u32, 25, 27, 28, 29, 30, 31, 32, 33]
                     .iter()
                     .map(|&binding| match binding {
                         0 => wgpu::BindGroupLayoutEntry {
@@ -922,7 +964,7 @@ impl VisualEffect for MilkDropEffect {
                 compilation_options: Default::default(),
                 cache: None,
             });
-            let resources: [(u32, &wgpu::Buffer); 8] = [
+            let resources: [(u32, &wgpu::Buffer); 9] = [
                 (0, ubo),
                 (25, q_buf),
                 (27, &mb_buf),
@@ -931,6 +973,7 @@ impl VisualEffect for MilkDropEffect {
                 (30, &plan_buf),
                 (31, &consts_buf),
                 (32, &state_buf),
+                (33, &wave_data_buf),
             ];
             self.geometry_bind_group = Some(
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -950,6 +993,7 @@ impl VisualEffect for MilkDropEffect {
                 geom: geom_buf,
                 plan: plan_buf,
                 consts: consts_buf,
+                wave_data: wave_data_buf,
             });
             tracing::info!("preset '{}': GPU geometry compute active", self.name);
         }
@@ -1571,11 +1615,13 @@ impl VisualEffect for MilkDropEffect {
 
         let mut geom_verts = Vec::new();
         self.geom_draw_calls.clear();
+        self.geom_draw_sources.clear();
         let engine_audio = EngineAudio::from(features);
-        self.math_engine.evaluate_custom_geometry(
+        self.math_engine.evaluate_custom_geometry_with_sources(
             &engine_audio,
             &mut geom_verts,
             &mut self.geom_draw_calls,
+            &mut self.geom_draw_sources,
         );
 
         if !geom_verts.is_empty() {
@@ -1640,17 +1686,25 @@ impl VisualEffect for MilkDropEffect {
                 }
             }
 
-            // P3 geometry pass: upload plan + consts from the CPU draw list,
-            // then dispatch. The kernel overwrites exactly the vertex ranges
-            // the CPU already wrote (same base offsets), so draw calls are
-            // unchanged.
+            // P3 geometry pass: upload plan + consts + wave audio from the
+            // CPU draw list / FFT snapshot, then dispatch. The kernel
+            // overwrites exactly the vertex ranges the CPU already wrote
+            // (same base offsets), so draw calls are unchanged.
             if let (Some(gp), Some(gbg), Some(gbufs)) = (
                 self.geometry_pipeline.as_ref(),
                 self.geometry_bind_group.as_ref(),
                 self.geometry_buffers.as_ref(),
             ) {
-                let plan = self.build_geometry_plan(&self.geom_draw_calls);
+                let plan = self.build_geometry_plan(&self.geom_draw_calls, &self.geom_draw_sources);
                 queue.write_buffer(&gbufs.plan, 0, bytemuck::cast_slice(&plan));
+
+                // Custom-wave audio (binding 33): [bins_l][bins_r][wave_l][wave_r].
+                let mut wave_data = [0.0f32; 2048];
+                wave_data[..512].copy_from_slice(&engine_audio.milkdrop_bins_l);
+                wave_data[512..1024].copy_from_slice(&engine_audio.milkdrop_bins_r);
+                wave_data[1024..1536].copy_from_slice(&engine_audio.waveform_l);
+                wave_data[1536..2048].copy_from_slice(&engine_audio.waveform_r);
+                queue.write_buffer(&gbufs.wave_data, 0, bytemuck::cast_slice(&wave_data));
 
                 let w = resolution.0.max(1) as f64;
                 let h = resolution.1.max(1) as f64;
@@ -1665,6 +1719,10 @@ impl VisualEffect for MilkDropEffect {
                 } else {
                     1.0
                 } as f32;
+                consts[2] = self.math_engine.get_param_float(
+                    "fwavescale",
+                    crate::config::get_milkdrop_default("fwavescale"),
+                ) as f32;
                 for i in 0..8u32 {
                     consts[7 + i as usize] = self
                         .math_engine

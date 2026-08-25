@@ -162,7 +162,7 @@ fn main() -> Result<()> {
         load_and_play(&drop_shared, path);
     });
 
-    // Optional overrides: gviz [--media <path>] [--presets <dir>]
+    // Optional overrides: gviz [--media <path>] [--presets <dir>] [--auto-switch <secs>]
     let mut args = std::env::args().skip(1);
     let mut pending_media: Option<String> = None;
     let mut pending_presets: Option<String> = None;
@@ -170,6 +170,13 @@ fn main() -> Result<()> {
         match arg.as_str() {
             "--media" => pending_media = args.next(),
             "--presets" => pending_presets = args.next(),
+            "--auto-switch" => {
+                if let Some(v) = args.next().and_then(|v| v.parse::<f32>().ok()) {
+                    gviz_viz::stage::AUTO_SWITCH_SECS
+                        .set(v)
+                        .expect("auto-switch set once");
+                }
+            }
             _ => {}
         }
     }

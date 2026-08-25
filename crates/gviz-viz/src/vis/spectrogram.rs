@@ -176,7 +176,7 @@ impl VisualEffect for SpectrogramEffect {
             let bin_end = bin_start + 8;
             let sum: f32 = features.bins[bin_start..bin_end].iter().sum();
             let avg = (sum / 8.0).clamp(0.0, 1.0);
-            let f16_val = crate::renderer::f16::f32_to_f16_bits(avg);
+            let f16_val = crate::renderer::texture::f32_to_f16_bits(avg);
             let pixel = (slot / 4) as usize;
             let ch = (slot % 4) as usize;
             let offset = pixel * 8 + ch * 2;
