@@ -83,7 +83,12 @@ pub struct ShaderSource {
     /// P1 per-frame compute module (flag-gated; see RENDER-CONTRACT 2.1).
     pub cached_per_frame_wgsl: Option<String>,
     /// P3 geometry compute module + required state slots (shape region
-    /// followed by wave region when waves are emitted).
+    /// followed by wave region when waves are emitted). `structure_static`
+    /// is false when any program assigns a structure-bearing parameter,
+    /// forcing CPU geometry evaluation even under the GPU flag.
     pub cached_geometry_wgsl: Option<String>,
     pub cached_geometry_state_slots: u32,
+    pub cached_geometry_structure_static: bool,
+    /// False when an enabled custom slot lacks a GPU program (CPU must draw it).
+    pub cached_geometry_custom_covered: bool,
 }

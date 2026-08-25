@@ -155,8 +155,9 @@ fn main() -> Result<()> {
         load_and_play(&drop_shared, path);
     });
 
-    // Optional overrides: gviz [--media <path>] [--presets <dir>] [--auto-switch <secs>]
+    // Optional overrides: gviz [--media <path>|<folder>] [--presets <dir>] [--auto-switch <secs>]
     //   [--interval <secs>] [--transition <slow|standard|fast|random|ms>] [--hard-cuts] [--glitch-cuts]
+    //   [--songlengths <HVSC Songlengths.txt>]
     let mut args = std::env::args().skip(1);
     let mut pending_media: Option<String> = None;
     let mut pending_presets: Option<String> = None;
@@ -188,6 +189,11 @@ fn main() -> Result<()> {
                 GLITCH_CUTS_OVERRIDE
                     .set(true)
                     .expect("glitch cuts set once");
+            }
+            "--songlengths" => {
+                if let Some(v) = args.next() {
+                    gviz_viz::audio::set_custom_songlengths_path(std::path::PathBuf::from(v));
+                }
             }
             _ => {}
         }

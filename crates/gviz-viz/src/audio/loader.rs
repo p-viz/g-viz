@@ -54,12 +54,9 @@ pub struct TrackMeta {
 use std::time::Duration;
 
 use crate::audio::seek::SeekError;
+use crate::audio::tracker::TrackerBackend;
 
 /// Trait for audio decoders / audio sources that produce interleaved f32 PCM samples.
-///
-/// g-viz divergence from t-viz: retro backends (TrackerBackend/SidBackend)
-/// rejoin this trait family in the retro phase; only Symphonia ships now.
-#[allow(dead_code)]
 pub trait AudioDecoderBackend: Send {
     /// Read the next chunk of interleaved f32 samples.
     /// Returns:
@@ -151,7 +148,7 @@ impl AudioDecoderBackend for SymphoniaBackend {
     }
 }
 
-/// Loads audio files using symphonia decoders.
+/// Loads audio files using symphonia or tracker module decoders.
 pub struct AudioLoader;
 
 impl AudioLoader {
@@ -162,14 +159,27 @@ impl AudioLoader {
 
     /// Load an audio file from the given path.
     ///
-    /// Probes the format and routes to the Symphonia backend.
-    /// (t-viz also dispatches MOD/XM/S3M/IT/SID here; those retro backends
-    /// land in the g-viz retro phase.)
+    /// Checks format/extension and routes to either Symphonia or the pure-Rust
+    /// Tracker backend (for Amiga MOD, XM, S3M, IT).
     pub fn load(&self, path: &str) -> Result<(LoadedAudio, TrackMeta), AudioError> {
         let ext = Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_lowercase());
+
+        // Fast path for tracker module extensions
+        if let Some(ref e) = ext
+            && (e == "mod" || e == "xm" || e == "s3m" || e == "it")
+        {
+            return TrackerBackend::load_file(path);
+        }
+
+        // Fast path for Commodore 64 SID files
+        if let Some(ref e) = ext
+            && e == "sid"
+        {
+            return crate::audio::sid::SidBackend::load_file(path);
+        }
 
         // 1. Open file for symphonia decoding
         let file = File::open(path).map_err(|_| AudioError::NotFound)?;
@@ -189,6 +199,13 @@ impl AudioLoader {
         {
             Ok(fr) => fr,
             Err(e) => {
+                // Fallback attempt with tracker module or SID loader on format failure
+                if let Ok(loaded_tracker) = TrackerBackend::load_file(path) {
+                    return Ok(loaded_tracker);
+                }
+                if let Ok(loaded_sid) = crate::audio::sid::SidBackend::load_file(path) {
+                    return Ok(loaded_sid);
+                }
                 return Err(match e {
                     SymphoniaError::Unsupported(_) => AudioError::UnsupportedFormat(e.to_string()),
                     SymphoniaError::IoError(_) => AudioError::Format(e.to_string()),
@@ -405,7 +422,7 @@ mod tests {
 
     #[test]
     fn test_loader_synthetic_wav_44100_mono() {
-        let dir = std::env::temp_dir().join(format!("gviz_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("t_viz_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("test_44100_mono.wav");
 
@@ -437,7 +454,7 @@ mod tests {
 
     #[test]
     fn test_loader_txt_as_audio() {
-        let dir = std::env::temp_dir().join(format!("gviz_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("t_viz_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("not_audio.wav");
 
@@ -453,7 +470,7 @@ mod tests {
 
     #[test]
     fn test_loader_synthetic_wav_different_rate() {
-        let dir = std::env::temp_dir().join(format!("gviz_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("t_viz_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("test_22050_stereo.wav");
 

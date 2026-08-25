@@ -83,7 +83,7 @@ origin).
 | t-viz assets/{shadertoy,textures} | gviz-viz assets/ | embedded via include_bytes (3.25 MiB total) |
 | t-viz engine/state.rs TransientState | gviz-viz engine/state.rs | extracted; full EngineState replaced by Stage seam + UI links |
 | t-viz config/defaults.rs | gviz-viz config/defaults.rs | extracted; CLI/settings replaced by shell Config + UI |
-| t-viz audio/{mod,loader,player,seek,scan}.rs | gviz-viz audio/ | retro backends (tracker/SID) stripped until the retro phase |
+| t-viz audio/** (mod,loader,player,seek,scan,tracker,sid/*) | gviz-viz audio/ | verbatim full set (retro included); doctest crate paths t_viz→gviz_viz |
 | t-viz engine/frame.rs process_audio_frame + audio_analysis.rs | gviz-viz analysis.rs | extracted standalone AudioAnalyzer |
 
 ## Stage/registry integration notes
@@ -110,7 +110,6 @@ origin).
 
 - Playlist management (multi-file queues, auto-advance, shuffle/repeat),
   transitions/beat-cuts and the ISF/MilkDrop UI parameter panels land next.
-- Retro formats (MOD/XM/S3M/IT/SID) land with the retro phase.
 - `dev_mode` is read at startup only; live watcher toggle deferred.
 - Seek slider commits on release; drag-scrubbing refinement deferred.
 

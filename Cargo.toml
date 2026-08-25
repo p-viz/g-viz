@@ -32,6 +32,12 @@ rand = "0.8"
 # FFT
 rustfft = "6"
 
+# Retro audio (tracker modules + C64 SID)
+xmrs = { version = "0.15", default-features = false, features = ["std", "import_mod", "import_xm", "import_s3m", "import_it"] }
+xmrsplayer = { version = "0.15", default-features = false, features = ["std", "import_mod", "import_xm", "import_s3m", "import_it"] }
+sidera = "1.1"
+md-5 = "0.10"
+
 # Shader ecosystem
 naga = { version = "30", features = ["glsl-in", "wgsl-out"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

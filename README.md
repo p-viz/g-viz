@@ -16,6 +16,17 @@ sitting on [`l-viz`](../l-viz) (shader transpilation core) alongside
       └───────────────────────┘                      └───────────────────────┘
 ```
 
+## Status: Phase 2 — retro audio formats ✅
+
+Full t-viz audio parity:
+
+- **Tracker modules** — Amiga MOD, XM, S3M, IT via `xmrs`/`xmrsplayer`
+  (extension fast-path + symphonia-failure fallback)
+- **C64 SID** — PSID/RSID via `sidera` + the built-in 6502 emulator,
+  HVSC Songlengths database support (`--songlengths <file>` for durations)
+- Verified by the lifted synthetic-SID suite (loader→engine round-trip) and
+  retro extension dispatch through scan/loader
+
 ## Status: Phase 1c — playlist, transitions, beat-cuts ✅
 
 Core playback/preset orchestration now at t-viz parity:

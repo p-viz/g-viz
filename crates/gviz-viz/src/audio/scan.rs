@@ -2,13 +2,17 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::audio::AudioEngine;
 use crate::audio::AudioFormat;
+use crate::engine::state::EngineState;
+
+pub const DEFAULT_MUSIC_FOLDER: &str = "music";
 
 /// Scan a directory for supported audio files.
 pub fn scan_audio_files(dir: &Path, recursive: bool) -> Vec<String> {
-    // g-viz divergence from t-viz: retro extensions (mod/xm/s3m/it/sid)
-    // rejoin the supported list with the retro backends.
-    const SUPPORTED: &[&str] = &["mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac"];
+    const SUPPORTED: &[&str] = &[
+        "mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac", "mod", "xm", "s3m", "it", "sid",
+    ];
     let mut files = Vec::new();
 
     let entries: Vec<_> = match std::fs::read_dir(dir) {
@@ -40,6 +44,49 @@ pub fn scan_audio_files(dir: &Path, recursive: bool) -> Vec<String> {
     files
 }
 
+/// Check for a default `music/` folder and attempt to load audio from it.
+/// Returns `true` if a playlist was successfully loaded, `false` otherwise.
+pub fn load_default_music(state: &mut EngineState, audio: &mut AudioEngine) -> bool {
+    let music_path = std::path::PathBuf::from(DEFAULT_MUSIC_FOLDER);
+    if !music_path.is_dir() {
+        return false;
+    }
+    let files = scan_audio_files(&music_path, true);
+    if files.is_empty() {
+        tracing::info!(
+            "Default music folder '{}' found but contains no supported audio files",
+            DEFAULT_MUSIC_FOLDER
+        );
+        return false;
+    }
+    state.set_playlist(files);
+    let first = state.playlist.playlist[0].clone();
+    state.playlist.current_file = Some(first.clone());
+    match audio.load(&first) {
+        Ok(format) => {
+            state.playlist.track_duration = duration_from_format(&format);
+            state.playlist.track_format = Some(format);
+            state.playlist.track_meta = audio.get_track_meta();
+            state.transition(crate::engine::state::AppState::Playing);
+            if let Err(e) = audio.play() {
+                tracing::error!("Failed to start playback: {}", e);
+            }
+            tracing::info!(
+                "Loaded {} file(s) from default music folder",
+                state.playlist.playlist.len()
+            );
+            true
+        }
+        Err(e) => {
+            tracing::error!(
+                "Failed to load first track from default music folder: {}",
+                e
+            );
+            false
+        }
+    }
+}
+
 /// Parse a .m3u playlist file, returning a list of absolute file paths.
 ///
 /// - One path per line
@@ -58,7 +105,9 @@ pub fn parse_m3u(path: &Path) -> Vec<String> {
 
     let parent = path.parent().unwrap_or(Path::new("."));
     let parent_canon_opt = std::fs::canonicalize(parent).ok();
-    const SUPPORTED: &[&str] = &["mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac"];
+    const SUPPORTED: &[&str] = &[
+        "mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac", "mod", "xm", "s3m", "it", "sid",
+    ];
     let mut files = Vec::new();
 
     for line in content.lines() {
@@ -130,7 +179,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_playlist_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("gviz_test_{}", name));
+        let dir = std::env::temp_dir().join(format!("t_viz_test_{}", name));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -178,7 +227,7 @@ mod tests {
             result[0]
         );
         assert!(
-            result[0].contains("gviz_test_"),
+            result[0].contains("t_viz_test_"),
             "should contain the temp dir name: {}",
             result[0]
         );

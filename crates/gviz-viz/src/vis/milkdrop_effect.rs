@@ -21,14 +21,33 @@ use wgpu::util::DeviceExt;
 
 /// GPU-side buffers for the P3 geometry compute pass.
 struct GeometryComputeBuffers {
-    /// Owned here so the GPU vertex stream outlives init(); all access goes
-    /// through the bind group.
-    #[allow(dead_code)]
-    geom: wgpu::Buffer,
     plan: wgpu::Buffer,
     consts: wgpu::Buffer,
     /// Host-uploaded audio ([bins_l][bins_r][wave_l][wave_r], binding 33).
     wave_data: wgpu::Buffer,
+}
+
+/// Baked custom-shape draw structure (flip mode): everything needed to
+/// synthesize draw calls + plan entries without running equations. Valid
+/// only while the module's `structure_static` holds.
+#[derive(Clone, Copy)]
+struct BakedShapeDraw {
+    slot: u32,
+    additive: bool,
+    num_inst: u32,
+    sides: u32,
+    border: bool,
+    thick: bool,
+}
+
+/// Baked custom-wave draw structure (flip mode).
+#[derive(Clone, Copy)]
+struct BakedWaveDraw {
+    slot: u32,
+    dots: bool,
+    additive: bool,
+    thick: bool,
+    samples: u32,
 }
 
 pub struct MilkDropEffect {
@@ -98,6 +117,15 @@ pub struct MilkDropEffect {
     /// P3 geometry compute module + required state slots (shape region
     /// followed by wave region when waves are emitted).
     geometry_compute_wgsl: Option<(String, u32)>,
+    /// True unless a program assigns a structure-bearing parameter
+    /// (shape `sides`/`border_a`/`thickoutline`, wave `samples`).
+    geometry_structure_static: bool,
+    /// True when every ENABLED custom shape/wave slot has a composed GPU
+    /// program (program-less enabled slots can only be drawn by the CPU).
+    geometry_custom_covered: bool,
+    /// Baked draw structure for flip-mode synthesis.
+    baked_shapes: Vec<BakedShapeDraw>,
+    baked_waves: Vec<BakedWaveDraw>,
     geometry_pipeline: Option<wgpu::ComputePipeline>,
     geometry_bind_group: Option<wgpu::BindGroup>,
     geometry_buffers: Option<GeometryComputeBuffers>,
@@ -192,6 +220,234 @@ impl MilkDropEffect {
         plan
     }
 
+    /// Pipeline name for the builtin wave from live context params
+    /// (`bwavethick` duplicates the draw call, never the compute range).
+    fn builtin_wave_pipeline(&self) -> (String, bool) {
+        let dots = self.math_engine.get_param_float("bwaveusedots", 0.0) != 0.0;
+        let additive = self.math_engine.get_param_float(
+            "badditivewaves",
+            self.math_engine.get_param_float("badditivewave", 0.0),
+        ) != 0.0;
+        let thick = self.math_engine.get_param_float("bwavethick", 0.0) != 0.0 && !dots;
+        let pipeline = match (dots, additive) {
+            (true, true) => "point_additive",
+            (true, false) => "point",
+            (false, true) => "line_additive",
+            (false, false) => "line",
+        };
+        (pipeline.to_string(), thick)
+    }
+
+    /// Builtin-wave smoothed vertex counts per draw range, mirroring the CPU
+    /// mode bodies exactly (pure arithmetic — no equations involved).
+    fn builtin_wave_draw_counts(&self, resolution: (u32, u32)) -> Vec<u32> {
+        let fshader = self.math_engine.get_param_float("fshader", 0.0);
+        let wave_a = self
+            .math_engine
+            .get_param_float("wave_a", crate::config::get_milkdrop_default("fwavealpha"));
+        if fshader >= 1.0 || wave_a <= 0.0 {
+            return Vec::new();
+        }
+        let raw = self.math_engine.get_param_float("nwavemode", 0.0);
+        let mode = if !raw.is_finite() || raw <= 0.0 {
+            0u32
+        } else {
+            ((raw.trunc() as u64) % 16) as u32
+        };
+        let resw = resolution.0.max(1) as f64;
+        let shrink = |n: u32| {
+            if n as f64 > resw / 3.0 { n / 3 } else { n }
+        };
+        let raws: Vec<u32> = match mode {
+            0 | 1 => vec![240],
+            2 | 3 | 5 => vec![480],
+            4 => vec![shrink(480)],
+            6 | 9 => vec![shrink(240)],
+            7 | 10 | 11 => vec![shrink(240), shrink(240)],
+            8 => vec![256],
+            _ => vec![240],
+        };
+        raws.iter().map(|n| 2 * n - 1).collect()
+    }
+
+    /// Motion-vector vertex count from live context params (0 = disabled).
+    fn motion_vector_count(&self) -> u32 {
+        let mv_a = self
+            .math_engine
+            .get_param_float("mv_a", crate::config::get_milkdrop_default("mv_a"));
+        if mv_a <= 0.0 {
+            return 0;
+        }
+        let mx = self
+            .math_engine
+            .get_param_float("mv_x", crate::config::get_milkdrop_default("mv_x"))
+            .max(0.0)
+            .trunc()
+            .min(u32::MAX as f64) as u32;
+        let my = self
+            .math_engine
+            .get_param_float("mv_y", crate::config::get_milkdrop_default("mv_y"))
+            .max(0.0)
+            .trunc()
+            .min(u32::MAX as f64) as u32;
+        if mx == 0 || my == 0 { 0 } else { mx * my * 2 }
+    }
+
+    /// Appends builtin-wave (slot 8) + motion-vector (slot 9) plan entries,
+    /// optionally synthesizing the matching draw calls, starting at `cursor`.
+    /// Returns the advanced cursor. Both modes share this: in dual mode the
+    /// CPU already produced identical ranges, in flip mode this IS the data.
+    #[allow(clippy::too_many_arguments)]
+    fn append_fixed_generator_geometry(
+        &self,
+        plan: &mut Vec<u32>,
+        mut synth_calls: Option<&mut Vec<DynamicDrawCall>>,
+        mut cursor: u32,
+        resolution: (u32, u32),
+    ) -> u32 {
+        for count in self.builtin_wave_draw_counts(resolution) {
+            plan.push(8);
+            plan.push(0);
+            plan.push(cursor);
+            plan.push(count);
+            plan[0] += 1;
+            if let Some(calls) = synth_calls.as_mut() {
+                let (pipeline, thick) = self.builtin_wave_pipeline();
+                calls.push(DynamicDrawCall {
+                    pipeline_type: pipeline.clone(),
+                    vertex_offset: cursor,
+                    vertex_count: count,
+                });
+                if thick {
+                    calls.push(DynamicDrawCall {
+                        pipeline_type: pipeline,
+                        vertex_offset: cursor,
+                        vertex_count: count,
+                    });
+                }
+            }
+            cursor += count;
+        }
+        let mv_count = self.motion_vector_count();
+        if mv_count > 0 {
+            plan.push(9);
+            plan.push(0);
+            plan.push(cursor);
+            plan.push(mv_count);
+            plan[0] += 1;
+            if let Some(calls) = synth_calls.as_mut() {
+                calls.push(DynamicDrawCall {
+                    pipeline_type: "line".to_string(),
+                    vertex_offset: cursor,
+                    vertex_count: mv_count,
+                });
+            }
+            cursor += mv_count;
+        }
+        cursor
+    }
+
+    /// Fills the geometry consts buffer (@31) post-per-frame. Layout must
+    /// match `render_geometry_contract_wgsl`'s doc comment exactly.
+    fn write_geometry_consts(
+        &self,
+        consts: &mut [f32; 64],
+        w: f64,
+        h: f64,
+        features: &AudioFeatures,
+    ) {
+        let get = |name: &str, default: f64| self.math_engine.get_param_float(name, default) as f32;
+        consts[0] = if w > 0.0 && h > 0.0 {
+            (h / w).min(1.0) as f32
+        } else {
+            1.0
+        };
+        consts[1] = if w > 0.0 && h > 0.0 {
+            (w / h).min(1.0) as f32
+        } else {
+            1.0
+        };
+        consts[2] = get(
+            "fwavescale",
+            crate::config::get_milkdrop_default("fwavescale"),
+        );
+        consts[3] = w as f32;
+        consts[4] = h as f32;
+        for i in 1..=8usize {
+            consts[7 + i] = get(&format!("t{i}"), 0.0);
+        }
+        consts[16] = get("nwavemode", 0.0);
+        consts[17] = get("wave_r", 1.0);
+        consts[18] = get("wave_g", 1.0);
+        consts[19] = get("wave_b", 1.0);
+        consts[20] = get("wave_x", 0.5);
+        consts[21] = get("wave_y", 0.5);
+        consts[22] = get("wave_a", crate::config::get_milkdrop_default("fwavealpha"));
+        consts[23] = get("fwavenwaveparam", 0.0);
+        consts[24] = (get("bmaximizewavecolor", 1.0) != 0.0) as u32 as f32;
+        // Brighten resolves through wave_brighten → bmaximizewavecolor → 1,
+        // mirroring the CPU fallback chain (presence test against context).
+        let brighten = self
+            .math_engine
+            .context_scope()
+            .get_opt("wave_brighten")
+            .map(|v| v as f32)
+            .unwrap_or(get("bmaximizewavecolor", 1.0));
+        consts[25] = (brighten > 0.0) as u32 as f32;
+        consts[26] =
+            (get("badditivewaves", f64::from(get("badditivewave", 0.0))) != 0.0) as u32 as f32;
+        consts[27] = (get("bwaveusedots", 0.0) != 0.0) as u32 as f32;
+        consts[28] = (get("bwavethick", 0.0) != 0.0) as u32 as f32;
+        consts[29] = (get("bmodwavealphabyvolume", 0.0) != 0.0) as u32 as f32;
+        consts[30] = get("fwavesmoothing", 0.75).clamp(0.0, 1.0);
+        consts[31] = get("modwavealphastart", 0.75);
+        consts[32] = get("modwavealphaend", 0.95);
+        let vol_raw = (features.bass_rel + features.mid_rel + features.treble_rel) * 0.333;
+        let volume = self
+            .math_engine
+            .context_scope()
+            .get_opt("volume")
+            .map(|v| v as f32)
+            .unwrap_or(vol_raw);
+        consts[33] = volume;
+        consts[34] = vol_raw;
+        consts[35] = get("treb", 0.0);
+        consts[36] = get("bass", 0.0);
+        consts[37] = get("mid", 0.0);
+        consts[38] = get("treble", 0.0);
+        consts[39] = get("fshader", 0.0);
+        consts[40] = get("mv_x", crate::config::get_milkdrop_default("mv_x"));
+        consts[41] = get("mv_y", crate::config::get_milkdrop_default("mv_y"));
+        consts[42] = get("mv_l", crate::config::get_milkdrop_default("mv_l"));
+        consts[43] = get("mv_r", crate::config::get_milkdrop_default("mv_r"));
+        consts[44] = get("mv_g", crate::config::get_milkdrop_default("mv_g"));
+        consts[45] = get("mv_b", crate::config::get_milkdrop_default("mv_b"));
+        consts[46] = get("mv_a", crate::config::get_milkdrop_default("mv_a"));
+        consts[47] = get("mv_dx", crate::config::get_milkdrop_default("mv_dx"));
+        consts[48] = get("mv_dy", crate::config::get_milkdrop_default("mv_dy"));
+    }
+
+    /// Total vertices the flip-mode synthesis would emit (capacity guard).
+    fn projected_flip_vertex_count(&self, resolution: (u32, u32)) -> u64 {
+        let mut n: u64 = 0;
+        for sh in &self.baked_shapes {
+            let border_strip = if sh.border { (sh.sides + 1) * 2 } else { 0 };
+            let per_inst = (sh.sides * 3 + border_strip) as u64
+                + u64::from(sh.border && sh.thick) * border_strip as u64;
+            n += per_inst * sh.num_inst as u64;
+        }
+        for wv in &self.baked_waves {
+            n += u64::from(wv.samples);
+        }
+        n += self
+            .builtin_wave_draw_counts(resolution)
+            .iter()
+            .map(|c| u64::from(*c))
+            .sum::<u64>();
+        n += u64::from(self.motion_vector_count());
+        n
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: impl Into<String>,
@@ -250,6 +506,10 @@ impl MilkDropEffect {
             per_frame_compute_pipeline: None,
             per_frame_bind_group: None,
             geometry_compute_wgsl: None,
+            geometry_structure_static: true,
+            geometry_custom_covered: true,
+            baked_shapes: Vec::new(),
+            baked_waves: Vec::new(),
             geometry_pipeline: None,
             geometry_bind_group: None,
             geometry_buffers: None,
@@ -265,9 +525,18 @@ impl MilkDropEffect {
 
     /// Attach the P3 geometry compute module (generated at load time).
     /// `state_slots` sizes the persistent state buffer (shape blocks first,
-    /// wave blocks appended). Call before `init()`.
-    pub fn set_geometry_compute_wgsl(&mut self, wgsl: String, state_slots: u32) {
+    /// wave blocks appended). `structure_static` / `custom_covered` gate the
+    /// CPU-fallback flip. Call before `init()`.
+    pub fn set_geometry_compute_wgsl(
+        &mut self,
+        wgsl: String,
+        state_slots: u32,
+        structure_static: bool,
+        custom_covered: bool,
+    ) {
         self.geometry_compute_wgsl = Some((wgsl, state_slots));
+        self.geometry_structure_static = structure_static;
+        self.geometry_custom_covered = custom_covered;
     }
 
     /// Whether the experimental GPU per-frame path is enabled
@@ -283,6 +552,15 @@ impl MilkDropEffect {
     /// pipeline was created.
     pub fn geometry_compute_active(&self) -> bool {
         self.geometry_pipeline.is_some()
+    }
+
+    /// Introspection (tests): whether update() takes the fallback-only flip
+    /// — the GPU module covers every enabled generator with static draw
+    /// structure, so CPU geometry evaluation is skipped entirely.
+    pub fn geometry_gpu_authoritative(&self) -> bool {
+        self.geometry_pipeline.is_some()
+            && self.geometry_structure_static
+            && self.geometry_custom_covered
     }
 
     /// Introspection (tests/diagnostics): the geometry compute WGSL source.
@@ -884,12 +1162,19 @@ impl VisualEffect for MilkDropEffect {
                 self.milkdrop_uniform_buffer.as_ref(),
             )
         {
-            let geom_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("{} Geom Vertices (GPU)", self.name)),
+            // The compute pass writes the SAME buffer the render graph draws
+            // from (VERTEX|STORAGE usage) — no copy-back needed. In dual
+            // mode the CPU upload lands first on the queue timeline and the
+            // kernel overwrites exactly the planned ranges.
+            let geom_vertex_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("{} Geometry Vertex Buffer", self.name)),
                 size: 65536 * 6 * 4,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
+            }));
+            self.geom_vertex_buffer = Some(geom_vertex_buf.clone());
             let plan_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{} Geom Plan", self.name)),
                 size: 8192 * 4,
@@ -969,7 +1254,7 @@ impl VisualEffect for MilkDropEffect {
                 (25, q_buf),
                 (27, &mb_buf),
                 (28, &gm_buf),
-                (29, &geom_buf),
+                (29, geom_vertex_buf.as_ref()),
                 (30, &plan_buf),
                 (31, &consts_buf),
                 (32, &state_buf),
@@ -990,44 +1275,151 @@ impl VisualEffect for MilkDropEffect {
             );
             self.geometry_pipeline = Some(pipeline);
             self.geometry_buffers = Some(GeometryComputeBuffers {
-                geom: geom_buf,
                 plan: plan_buf,
                 consts: consts_buf,
                 wave_data: wave_data_buf,
             });
+            // Baked draw structure for flip-mode synthesis (mirrors the CPU
+            // engine's pre-program context reads exactly).
+            for s in 0..4u32 {
+                if self
+                    .math_engine
+                    .get_param_float(&format!("shapecode_{s}_enabled"), 0.0)
+                    != 0.0
+                {
+                    let sides = self
+                        .math_engine
+                        .get_param_float(&format!("shapecode_{s}_sides"), 4.0)
+                        .max(0.0)
+                        .trunc()
+                        .clamp(3.0, 100.0) as u32;
+                    let num_inst = self
+                        .math_engine
+                        .get_param_float(&format!("shapecode_{s}_num_inst"), 1.0)
+                        .max(0.0)
+                        .trunc()
+                        .clamp(1.0, 1024.0) as u32;
+                    let border = self
+                        .math_engine
+                        .get_param_float(&format!("shapecode_{s}_border_a"), 0.0)
+                        > 0.0;
+                    let thick = self
+                        .math_engine
+                        .get_param_float(&format!("shapecode_{s}_thickoutline"), 0.0)
+                        != 0.0;
+                    let additive = self
+                        .math_engine
+                        .get_param_float(&format!("shapecode_{s}_additive"), 0.0)
+                        != 0.0;
+                    self.baked_shapes.push(BakedShapeDraw {
+                        slot: s,
+                        additive,
+                        num_inst,
+                        sides,
+                        border,
+                        thick,
+                    });
+                }
+            }
+            for w in 0..4u32 {
+                if self
+                    .math_engine
+                    .get_param_float(&format!("wavecode_{w}_enabled"), 0.0)
+                    != 0.0
+                {
+                    let mode_zero = self
+                        .math_engine
+                        .get_param_float(&format!("wavecode_{w}_mode"), 1.0)
+                        == 0.0;
+                    let dots = mode_zero
+                        || self
+                            .math_engine
+                            .get_param_float(&format!("wavecode_{w}_busedots"), 0.0)
+                            != 0.0;
+                    let additive = self
+                        .math_engine
+                        .get_param_float(&format!("wavecode_{w}_badditive"), 0.0)
+                        != 0.0;
+                    let thick = self
+                        .math_engine
+                        .get_param_float(&format!("wavecode_{w}_bdrawthick"), 0.0)
+                        != 0.0;
+                    let samples = self
+                        .math_engine
+                        .get_param_float(&format!("wavecode_{w}_samples"), 512.0)
+                        .max(0.0)
+                        .trunc()
+                        .clamp(1.0, 512.0) as u32;
+                    self.baked_waves.push(BakedWaveDraw {
+                        slot: w,
+                        dots,
+                        additive,
+                        thick,
+                        samples,
+                    });
+                }
+            }
             tracing::info!("preset '{}': GPU geometry compute active", self.name);
         }
 
-        let dummy_mesh = vec![
+        // The warp mesh is a STATIC fullscreen quad (D-02): upload the real
+        // vertices once here. Under T_VIZ_GPU_PER_FRAME the per-vertex
+        // equations run inside the per-frame dispatch (center-vertex
+        // semantics), so update() never needs to re-upload or re-evaluate.
+        let static_mesh = [
             WarpVertex {
-                position: [0.0, 0.0],
-                uv: [0.0, 0.0]
-            };
-            6
+                position: [-1.0, 1.0],
+                uv: [0.0, 0.0],
+            },
+            WarpVertex {
+                position: [-1.0, -1.0],
+                uv: [0.0, 1.0],
+            },
+            WarpVertex {
+                position: [1.0, 1.0],
+                uv: [1.0, 0.0],
+            },
+            WarpVertex {
+                position: [1.0, 1.0],
+                uv: [1.0, 0.0],
+            },
+            WarpVertex {
+                position: [-1.0, -1.0],
+                uv: [0.0, 1.0],
+            },
+            WarpVertex {
+                position: [1.0, -1.0],
+                uv: [1.0, 1.0],
+            },
         ];
         self.vertex_buffer = Some(Arc::new(device.create_buffer_init(
             &wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("{} Mesh Vertex Buffer", self.name)),
-                contents: bytemuck::cast_slice(&dummy_mesh),
+                contents: bytemuck::cast_slice(&static_mesh),
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             },
         )));
-        self.mesh_vertex_count = 6;
+        self.mesh_vertex_count = static_mesh.len() as u32;
 
-        let dummy_geom = vec![
-            GeometryVertex {
-                position: [0.0, 0.0],
-                color: [0.0, 0.0, 0.0, 0.0]
-            };
-            65536
-        ];
-        self.geom_vertex_buffer = Some(Arc::new(device.create_buffer_init(
-            &wgpu::util::BufferInitDescriptor {
-                label: Some(&format!("{} Geometry Vertex Buffer", self.name)),
-                contents: bytemuck::cast_slice(&dummy_geom),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            },
-        )));
+        // CPU-only path: create the geometry vertex buffer here. When the
+        // GPU compute is active it was already created (VERTEX|STORAGE)
+        // above and the kernel owns its contents.
+        if self.geom_vertex_buffer.is_none() {
+            let dummy_geom = vec![
+                GeometryVertex {
+                    position: [0.0, 0.0],
+                    color: [0.0, 0.0, 0.0, 0.0]
+                };
+                65536
+            ];
+            self.geom_vertex_buffer = Some(Arc::new(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("{} Geometry Vertex Buffer", self.name)),
+                    contents: bytemuck::cast_slice(&dummy_geom),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                },
+            )));
+        }
 
         self.geom_pipelines = Some(Arc::new(GeometryPipelines::new(
             device,
@@ -1607,36 +1999,141 @@ impl VisualEffect for MilkDropEffect {
             queue.write_buffer(buf, 0, bytemuck::cast_slice(&q_vals));
         }
 
-        let mesh = self.math_engine.generate_warp_mesh(32, 24);
-        self.mesh_vertex_count = mesh.len() as u32;
-        if let Some(ref v_buf) = self.vertex_buffer {
-            queue.write_buffer(v_buf, 0, bytemuck::cast_slice(&mesh));
+        // Warp mesh: with the GPU per-frame module active, the per-vertex
+        // pass already ran inside that dispatch (center-vertex warp-param
+        // propagation into Q slots 32..40) and the mesh itself is a static
+        // quad uploaded at init — skip both the CPU evaluation and the
+        // redundant upload. Without the module the CPU engine stays
+        // authoritative exactly as before.
+        if self.per_frame_compute_pipeline.is_none() {
+            let mesh = self.math_engine.generate_warp_mesh(32, 24);
+            self.mesh_vertex_count = mesh.len() as u32;
+            if let Some(ref v_buf) = self.vertex_buffer {
+                queue.write_buffer(v_buf, 0, bytemuck::cast_slice(&mesh));
+            }
         }
 
         let mut geom_verts = Vec::new();
         self.geom_draw_calls.clear();
         self.geom_draw_sources.clear();
         let engine_audio = EngineAudio::from(features);
-        self.math_engine.evaluate_custom_geometry_with_sources(
-            &engine_audio,
-            &mut geom_verts,
-            &mut self.geom_draw_calls,
-            &mut self.geom_draw_sources,
-        );
 
-        if !geom_verts.is_empty() {
-            if geom_verts.len() > 65536 {
-                geom_verts.truncate(65536);
-                for draw in &mut self.geom_draw_calls {
-                    if draw.vertex_offset >= 65536 {
-                        draw.vertex_count = 0;
-                    } else if draw.vertex_offset + draw.vertex_count > 65536 {
-                        draw.vertex_count = 65536 - draw.vertex_offset;
+        // Full-P3 flip: when the GPU module covers every enabled generator
+        // and no program mutates draw structure, skip CPU geometry
+        // evaluation entirely — draw calls and plan are synthesized from
+        // baked parameters + live context queries. Otherwise the CPU engine
+        // stays authoritative and the kernel overwrites its ranges.
+        let flip_possible = self.geometry_pipeline.is_some()
+            && self.geometry_structure_static
+            && self.geometry_custom_covered;
+        let mut flipped = false;
+        let mut plan: Vec<u32> = Vec::new();
+        if flip_possible && self.projected_flip_vertex_count(resolution) <= 65536 {
+            let mut cursor = 0u32;
+            for sh in &self.baked_shapes {
+                let fill = sh.sides * 3;
+                let strip = if sh.border { (sh.sides + 1) * 2 } else { 0 };
+                let total = fill + strip + u32::from(sh.border && sh.thick) * strip;
+                let fill_pipeline = if sh.additive {
+                    "shape_fill_additive"
+                } else {
+                    "shape_fill"
+                };
+                let border_pipeline = if sh.additive {
+                    "border_additive"
+                } else {
+                    "border"
+                };
+                for inst in 0..sh.num_inst {
+                    let vertex_base = cursor;
+                    plan.push(sh.slot);
+                    plan.push(inst);
+                    plan.push(vertex_base);
+                    plan.push(total);
+                    plan[0] += 1;
+                    self.geom_draw_calls.push(DynamicDrawCall {
+                        pipeline_type: fill_pipeline.to_string(),
+                        vertex_offset: vertex_base,
+                        vertex_count: fill,
+                    });
+                    let mut off = vertex_base + fill;
+                    if sh.border {
+                        self.geom_draw_calls.push(DynamicDrawCall {
+                            pipeline_type: border_pipeline.to_string(),
+                            vertex_offset: off,
+                            vertex_count: strip,
+                        });
+                        off += strip;
+                        if sh.thick {
+                            self.geom_draw_calls.push(DynamicDrawCall {
+                                pipeline_type: border_pipeline.to_string(),
+                                vertex_offset: off,
+                                vertex_count: strip,
+                            });
+                        }
                     }
+                    cursor += total;
                 }
             }
-            if let Some(ref g_buf) = self.geom_vertex_buffer {
-                queue.write_buffer(g_buf, 0, bytemuck::cast_slice(&geom_verts));
+            for wv in &self.baked_waves {
+                let pipeline = match (wv.dots, wv.additive) {
+                    (true, true) => "point_additive",
+                    (true, false) => "point",
+                    (false, true) => "line_additive",
+                    (false, false) => "line",
+                };
+                plan.push(4 + wv.slot);
+                plan.push(0);
+                plan.push(cursor);
+                plan.push(wv.samples);
+                plan[0] += 1;
+                self.geom_draw_calls.push(DynamicDrawCall {
+                    pipeline_type: pipeline.to_string(),
+                    vertex_offset: cursor,
+                    vertex_count: wv.samples,
+                });
+                if wv.thick && !wv.dots {
+                    self.geom_draw_calls.push(DynamicDrawCall {
+                        pipeline_type: pipeline.to_string(),
+                        vertex_offset: cursor,
+                        vertex_count: wv.samples,
+                    });
+                }
+                cursor += wv.samples;
+            }
+            let mut fixed_calls = Vec::new();
+            self.append_fixed_generator_geometry(
+                &mut plan,
+                Some(&mut fixed_calls),
+                cursor,
+                resolution,
+            );
+            self.geom_draw_calls.extend(fixed_calls);
+            flipped = true;
+        }
+
+        if !flipped {
+            self.math_engine.evaluate_custom_geometry_with_sources(
+                &engine_audio,
+                &mut geom_verts,
+                &mut self.geom_draw_calls,
+                &mut self.geom_draw_sources,
+            );
+
+            if !geom_verts.is_empty() {
+                if geom_verts.len() > 65536 {
+                    geom_verts.truncate(65536);
+                    for draw in &mut self.geom_draw_calls {
+                        if draw.vertex_offset >= 65536 {
+                            draw.vertex_count = 0;
+                        } else if draw.vertex_offset + draw.vertex_count > 65536 {
+                            draw.vertex_count = 65536 - draw.vertex_offset;
+                        }
+                    }
+                }
+                if let Some(ref g_buf) = self.geom_vertex_buffer {
+                    queue.write_buffer(g_buf, 0, bytemuck::cast_slice(&geom_verts));
+                }
             }
         }
 
@@ -1686,16 +2183,26 @@ impl VisualEffect for MilkDropEffect {
                 }
             }
 
-            // P3 geometry pass: upload plan + consts + wave audio from the
-            // CPU draw list / FFT snapshot, then dispatch. The kernel
-            // overwrites exactly the vertex ranges the CPU already wrote
-            // (same base offsets), so draw calls are unchanged.
+            // P3 geometry pass: upload plan + consts + wave audio, then
+            // dispatch. Dual mode: the kernel overwrites exactly the vertex
+            // ranges the CPU wrote (same base offsets). Flip mode: the
+            // kernel IS the source of every custom-geometry vertex.
             if let (Some(gp), Some(gbg), Some(gbufs)) = (
                 self.geometry_pipeline.as_ref(),
                 self.geometry_bind_group.as_ref(),
                 self.geometry_buffers.as_ref(),
             ) {
-                let plan = self.build_geometry_plan(&self.geom_draw_calls, &self.geom_draw_sources);
+                if !flipped {
+                    let mut cpu_plan =
+                        self.build_geometry_plan(&self.geom_draw_calls, &self.geom_draw_sources);
+                    self.append_fixed_generator_geometry(
+                        &mut cpu_plan,
+                        None,
+                        geom_verts.len() as u32,
+                        resolution,
+                    );
+                    plan = cpu_plan;
+                }
                 queue.write_buffer(&gbufs.plan, 0, bytemuck::cast_slice(&plan));
 
                 // Custom-wave audio (binding 33): [bins_l][bins_r][wave_l][wave_r].
@@ -1709,26 +2216,7 @@ impl VisualEffect for MilkDropEffect {
                 let w = resolution.0.max(1) as f64;
                 let h = resolution.1.max(1) as f64;
                 let mut consts = [0.0f32; 64];
-                consts[0] = if w > 0.0 && h > 0.0 {
-                    (h / w).min(1.0)
-                } else {
-                    1.0
-                } as f32;
-                consts[1] = if w > 0.0 && h > 0.0 {
-                    (w / h).min(1.0)
-                } else {
-                    1.0
-                } as f32;
-                consts[2] = self.math_engine.get_param_float(
-                    "fwavescale",
-                    crate::config::get_milkdrop_default("fwavescale"),
-                ) as f32;
-                for i in 0..8u32 {
-                    consts[7 + i as usize] = self
-                        .math_engine
-                        .get_param_float(&format!("t{}", i + 1), 0.0)
-                        as f32;
-                }
+                self.write_geometry_consts(&mut consts, w, h, features);
                 queue.write_buffer(&gbufs.consts, 0, bytemuck::cast_slice(&consts));
 
                 {

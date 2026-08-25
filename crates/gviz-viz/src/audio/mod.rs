@@ -1,15 +1,9 @@
-//! Audio engine layer (lifted from t-viz).
-//!
-//! g-viz divergence from t-viz: retro backends (tracker modules via
-//! `xmrs`, C64 SID via `sidera` + the 6502 emulator) are deferred to the
-//! retro phase; `loader.rs` and this module's exports are trimmed
-//! accordingly. Everything else — symphonia decode thread, cpal output,
-//! loopback/mic capture, seek, FFT snapshot ring — is verbatim.
-
 pub mod loader;
 pub mod player;
 pub mod scan;
 pub mod seek;
+pub mod sid;
+pub mod tracker;
 
 pub use loader::{
     AudioDecoderBackend, AudioError, AudioFormat, AudioLoader, LoadedAudio, TrackMeta,
@@ -17,6 +11,11 @@ pub use loader::{
 pub use player::{AudioPlayer, PlayerError};
 pub use scan::*;
 pub use seek::{SeekError, SeekTarget};
+pub use sid::{
+    SidBackend, SidHeader, SonglengthDb, find_songlengths_file, get_or_load_db,
+    set_custom_songlengths_path,
+};
+pub use tracker::TrackerBackend;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -47,6 +46,20 @@ impl AudioEngine {
     }
 
     /// Load an audio file from the given filesystem path and prepare it for playback.
+    ///
+    /// This clears any existing player, decodes the file via the loader, creates an
+    /// `AudioPlayer` for the decoded audio, stores that player on the engine, and
+    /// returns the audio's `AudioFormat`. Loader errors are propagated; player
+    /// construction failures are converted to `AudioError::Decode`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use gviz_viz::audio::AudioEngine;
+    /// let mut engine = AudioEngine::new();
+    /// let format = engine.load("path/to/track.mp3").expect("failed to load audio");
+    /// // `format` contains the loaded audio's format (sample rate, channels, etc.)
+    /// ```
     pub fn load(&mut self, path: &str) -> Result<AudioFormat, AudioError> {
         // Clear current player first so we don't leave a stale player on failure
         self.player = None;
@@ -79,6 +92,18 @@ impl AudioEngine {
     }
 
     /// Stop audio playback if a player is present.
+    ///
+    /// This is a no-op when no player has been created or loaded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use gviz_viz::audio::AudioEngine;
+    /// let mut engine = AudioEngine::new();
+    /// // safe to call even when nothing is loaded
+    /// engine.stop();
+    /// assert!(!engine.is_playing());
+    /// ```
     pub fn stop(&mut self) {
         if let Some(ref mut player) = self.player {
             player.stop();
@@ -110,6 +135,9 @@ impl AudioEngine {
     }
 
     /// Start microphone input capture from the default input device.
+    ///
+    /// Creates an input stream on the default input device to capture
+    /// microphone audio. No audio file needs to be loaded.
     pub fn start_mic_input(&mut self) -> Result<(), PlayerError> {
         // Clear any existing player
         self.player = None;
@@ -132,8 +160,19 @@ impl AudioEngine {
 
     /// Seek the active player to the specified playback position.
     ///
-    /// Returns the resulting playback position after seeking on success, or a `SeekError`
-    /// if no player exists or the seek operation fails.
+    /// Returns the resulting playback position after seeking on success, or a `SeekError` if no
+    /// player exists or the seek operation fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use gviz_viz::audio::AudioEngine;
+    /// let mut engine = AudioEngine::default();
+    /// // No audio loaded, so seeking fails.
+    /// let res = engine.seek(Duration::from_secs(1));
+    /// assert!(res.is_err());
+    /// ```
     pub fn seek(&mut self, position: Duration) -> Result<Duration, SeekError> {
         let player = self
             .player
@@ -154,7 +193,6 @@ impl AudioEngine {
 
     /// Expose ring buffer reference for cpal playback callback.
     /// Falls back to an empty dummy buffer when no audio is loaded (demo mode).
-    #[allow(dead_code)]
     pub fn player_ring_buffer(&self) -> Arc<Mutex<HeapRb<f32>>> {
         self.player
             .as_ref()
@@ -227,7 +265,7 @@ impl AudioEngine {
     }
 
     /// Get the track metadata of the currently loaded audio.
-    pub fn get_track_meta(&self) -> Option<TrackMeta> {
+    pub fn get_track_meta(&self) -> Option<crate::audio::TrackMeta> {
         self.player.as_ref().and_then(|p| p.get_track_meta())
     }
 }

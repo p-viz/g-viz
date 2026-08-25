@@ -24,6 +24,12 @@ ringbuf = "0.4"
 rubato = "2"
 audioadapter-buffers = "3"
 
+# Retro audio (tracker modules + C64 SID)
+xmrs = { workspace = true }
+xmrsplayer = { workspace = true }
+sidera = { workspace = true }
+md-5 = { workspace = true }
+
 # Shader ecosystem
 naga = { workspace = true }
 image = { workspace = true }
