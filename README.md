@@ -16,6 +16,21 @@ sitting on [`l-viz`](../l-viz) (shader transpilation core) alongside
       └───────────────────────┘                      └───────────────────────┘
 ```
 
+## Status: Phase 1c — playlist, transitions, beat-cuts ✅
+
+Core playback/preset orchestration now at t-viz parity:
+
+- **Playlist** — folder scan / m3u-style queues, queue browser (click to
+  play), prev/next with double-tap-restart, shuffle + repeat off/all/one,
+  track-end auto-advance with pause-at-end
+- **Transitions** — crossfaded preset switching through the 8-mode
+  transition shader (fade/wipe/iris/dissolve/swirl/zoom/pixelate), speed
+  from config (`slow|standard|fast|random|<ms>`)
+- **Beat cuts** — hard-cuts and glitch-cuts (400ms decrunching overlay) on
+  the 30s-cooldown / random-window controller; `--hard-cuts` `--glitch-cuts`
+- **Preset auto-advance** — interval slider (persisted) + Sequential/Shuffle/
+  Off cycling modes
+
 ## Status: Phase 1b — full shader preset ecosystem ✅
 
 Everything in 1a, plus the complete t-viz preset ecosystem (verified against

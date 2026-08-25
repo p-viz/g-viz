@@ -22,6 +22,14 @@ pub struct Config {
     pub preset_dir: String,
     /// Hot-reload preset watching (startup-only; requires restart).
     pub dev_mode: bool,
+    /// Preset auto-advance interval in seconds (0 = disabled).
+    pub preset_interval: u64,
+    /// Crossfade speed: slow | standard | fast | random | <ms>.
+    pub transition_speed: String,
+    /// Beat-triggered instant preset switches (startup-only).
+    pub hard_cuts: bool,
+    /// Beat-triggered glitch effect + preset switch (startup-only).
+    pub glitch_cuts: bool,
 }
 
 impl Default for Config {
@@ -32,6 +40,10 @@ impl Default for Config {
             sensitivity: 1.0,
             preset_dir: "presets".to_string(),
             dev_mode: false,
+            preset_interval: 15,
+            transition_speed: "random".to_string(),
+            hard_cuts: false,
+            glitch_cuts: false,
         }
     }
 }
@@ -67,6 +79,18 @@ impl Config {
         });
         config.apply_field(&value, &["devMode", "dev_mode"], |c, v| {
             c.dev_mode = v;
+        });
+        config.apply_field(&value, &["presetInterval", "preset_interval"], |c, v| {
+            c.preset_interval = v;
+        });
+        config.apply_field(&value, &["transitionSpeed", "transition_speed"], |c, v| {
+            c.transition_speed = v;
+        });
+        config.apply_field(&value, &["hardCuts", "hard_cuts"], |c, v| {
+            c.hard_cuts = v;
+        });
+        config.apply_field(&value, &["glitchCuts", "glitch_cuts"], |c, v| {
+            c.glitch_cuts = v;
         });
 
         Ok(config)

@@ -10,7 +10,7 @@ use dear_imgui_rs::{Condition, Ui};
 use gviz_shell::app::{Application, UiActions};
 use gviz_shell::config::Config;
 use gviz_shell::logger::{self, LogLevel};
-use gviz_viz::audio::{AudioEngine, TrackMeta, scan};
+use gviz_viz::audio::{AudioEngine, scan};
 use gviz_viz::stage::{PlaybackStatus, Source, StageCommands, StageLinks, StageSettings, VizStage};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,45 +41,22 @@ impl Shared {
     }
 }
 
-fn track_label(meta: &Option<TrackMeta>, path: &str) -> String {
-    if let Some(meta) = meta
-        && !meta.title.is_empty()
-    {
-        return meta.title.clone();
+/// Send a playlist (e.g. a scanned folder) to the stage and play `index`.
+fn load_playlist(shared: &Shared, files: Vec<String>, index: usize) {
+    if let Ok(mut commands) = shared.commands.lock() {
+        commands.playlist_set = Some(files);
+        commands.playlist_play = Some(index);
     }
-    std::path::Path::new(path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string())
 }
 
-/// Load `path` into the engine and start playback, updating status.
+/// Load `path` as a one-track queue and start playback (the stage performs
+/// the actual engine work when it consumes the commands this frame).
 fn load_and_play(shared: &Shared, path: &str) {
-    let mut engine = shared.audio.lock().expect("audio engine mutex poisoned");
-    match engine.load(path) {
-        Ok(format) => {
-            let meta = engine.get_track_meta();
-            let label = track_label(&meta, path);
-            let duration = scan::duration_from_format(&format).map(|d| d.as_secs_f64());
-            if let Err(e) = engine.play() {
-                logger::error(format!("Failed to start playback: {e}"));
-            } else {
-                logger::info(format!("Loaded: {label} ({})", format.codec_name));
-            }
-            let mut status = shared.status.lock().expect("status mutex poisoned");
-            *status = PlaybackStatus {
-                playing: engine.is_playing(),
-                elapsed: 0.0,
-                duration,
-                track: label,
-                codec: format.codec_name.clone(),
-                sample_rate: format.sample_rate,
-                source: Source::File,
-                ..PlaybackStatus::default()
-            };
-        }
-        Err(e) => logger::error(format!("Failed to load '{path}': {e}")),
-    }
+    let Ok(mut commands) = shared.commands.lock() else {
+        return;
+    };
+    commands.playlist_set = Some(vec![path.to_string()]);
+    commands.playlist_play = Some(0);
 }
 
 fn seek_to(shared: &Shared, seconds: f64) {
@@ -144,25 +121,42 @@ fn main() -> Result<()> {
             .get()
             .cloned()
             .unwrap_or_else(|| config.preset_dir.clone());
+        let interval = INTERVAL_OVERRIDE
+            .get()
+            .copied()
+            .unwrap_or(config.preset_interval);
+        let transition_speed = parse_transition_speed(
+            TRANSITION_OVERRIDE
+                .get()
+                .map(|s| s.as_str())
+                .unwrap_or(&config.transition_speed),
+        );
         Ok(VizStage::new(
             device,
             queue,
             format,
             size,
-            config.sensitivity,
-            std::path::Path::new(&preset_dir),
-            config.dev_mode,
+            gviz_viz::stage::VizConfig {
+                sensitivity: config.sensitivity,
+                preset_dir: std::path::PathBuf::from(preset_dir),
+                dev_mode: config.dev_mode,
+                preset_interval_secs: interval,
+                transition_speed,
+                hard_cuts: *HARD_CUTS_OVERRIDE.get().unwrap_or(&config.hard_cuts),
+                glitch_cuts: *GLITCH_CUTS_OVERRIDE.get().unwrap_or(&config.glitch_cuts),
+            },
             stage_links,
         ))
     });
 
-    // Files dropped onto the window load immediately.
+    // Files dropped onto the window load immediately (as a one-track queue).
     let drop_shared = shared.clone();
     let on_drop = Box::new(move |path: &str| {
         load_and_play(&drop_shared, path);
     });
 
     // Optional overrides: gviz [--media <path>] [--presets <dir>] [--auto-switch <secs>]
+    //   [--interval <secs>] [--transition <slow|standard|fast|random|ms>] [--hard-cuts] [--glitch-cuts]
     let mut args = std::env::args().skip(1);
     let mut pending_media: Option<String> = None;
     let mut pending_presets: Option<String> = None;
@@ -177,6 +171,24 @@ fn main() -> Result<()> {
                         .expect("auto-switch set once");
                 }
             }
+            "--interval" => {
+                if let Some(v) = args.next().and_then(|v| v.parse::<u64>().ok()) {
+                    INTERVAL_OVERRIDE.set(v).expect("interval set once");
+                }
+            }
+            "--transition" => {
+                if let Some(v) = args.next() {
+                    TRANSITION_OVERRIDE.set(v).expect("transition set once");
+                }
+            }
+            "--hard-cuts" => {
+                HARD_CUTS_OVERRIDE.set(true).expect("hard cuts set once");
+            }
+            "--glitch-cuts" => {
+                GLITCH_CUTS_OVERRIDE
+                    .set(true)
+                    .expect("glitch cuts set once");
+            }
             _ => {}
         }
     }
@@ -186,8 +198,24 @@ fn main() -> Result<()> {
             .expect("preset dir override set once");
     }
     if let Some(path) = pending_media {
-        logger::info("Loading media from command line");
-        load_and_play(&shared, &path);
+        let p = std::path::PathBuf::from(&path);
+        if p.is_dir() {
+            // Folder media: scan into a playlist and start the first track.
+            let files = scan::scan_audio_files(&p, true);
+            if files.is_empty() {
+                logger::warning(format!("No supported audio files in {}", p.display()));
+            } else {
+                logger::info(format!(
+                    "Queueing {} file(s) from {}",
+                    files.len(),
+                    p.display()
+                ));
+                load_playlist(&shared, files, 0);
+            }
+        } else {
+            logger::info("Loading media from command line");
+            load_and_play(&shared, &path);
+        }
     }
 
     logger::info("g-viz starting");
@@ -262,6 +290,68 @@ fn draw_transport_window(
                 engine.stop();
             }
 
+            // Playlist transport + modes.
+            if ui.button("|< Prev")
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.prev_track = true;
+            }
+            ui.same_line();
+            if ui.button("Next >|")
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.next_track = true;
+            }
+            ui.same_line();
+            let shuf_label = if status.shuffle {
+                "Shuffle: On"
+            } else {
+                "Shuffle: Off"
+            };
+            if ui.button(shuf_label)
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.toggle_shuffle = true;
+            }
+            ui.same_line();
+            let repeat_label = match status.repeat_mode {
+                1 => "Repeat: All",
+                2 => "Repeat: One",
+                _ => "Repeat: Off",
+            };
+            if ui.button(repeat_label)
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.cycle_repeat = true;
+            }
+
+            // Queue browser.
+            if !status.playlist.is_empty() {
+                ui.separator();
+                ui.text(format!("Queue ({} tracks)", status.playlist.len()));
+                ui.list_box_config("##queue")
+                    .size([0.0, 140.0])
+                    .build(ui, || {
+                        for (i, track) in status.playlist.iter().enumerate() {
+                            let label = format!(
+                                "{}. {}",
+                                i + 1,
+                                std::path::Path::new(track)
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| track.clone())
+                            );
+                            let clicked = ui
+                                .selectable_config(label.as_str())
+                                .selected(i == status.playlist_index)
+                                .build();
+                            if clicked && let Ok(mut c) = shared.commands.lock() {
+                                c.playlist_play = Some(i);
+                            }
+                        }
+                    });
+            }
+
             ui.separator();
 
             ui.set_next_item_width(-70.0);
@@ -272,6 +362,20 @@ fn draw_transport_window(
             ui.same_line();
             if ui.button("Load") && !state.media_path.is_empty() {
                 load_and_play(shared, &state.media_path);
+            }
+            if ui.button("Load Folder") && !state.media_path.is_empty() {
+                let dir = std::path::PathBuf::from(&state.media_path);
+                if dir.is_dir() {
+                    let files = scan::scan_audio_files(&dir, true);
+                    if files.is_empty() {
+                        logger::warning(format!("No supported audio files in {}", dir.display()));
+                    } else {
+                        logger::info(format!("Queueing {} file(s) from folder", files.len()));
+                        load_playlist(shared, files, 0);
+                    }
+                } else {
+                    logger::warning("Load Folder needs a directory path in the field above");
+                }
             }
 
             if ui.button("Loopback") {
@@ -416,6 +520,33 @@ fn draw_settings_window(
             }
 
             ui.separator();
+
+            // Preset auto-advance + cycling modes.
+            ui.text(format!("Preset auto-advance: {}", status.preset_repeat));
+            if ui.button("Cycle Advance Mode")
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.cycle_preset_repeat = true;
+            }
+            ui.same_line();
+            if ui.button("Preset Shuffle")
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.toggle_preset_shuffle = true;
+            }
+            let mut interval = config.preset_interval.min(120) as i32;
+            {
+                let fmt: dear_imgui_rs::NumericFormat<i32> =
+                    "%ds".try_into().expect("valid numeric format");
+                ui.slider_config("Advance Interval", 0, 120)
+                    .display_format(fmt)
+                    .build(&mut interval);
+            }
+            if ui.is_item_deactivated_after_edit() {
+                actions.preset_interval = Some(interval as u64);
+                logger::info(format!("Preset auto-advance interval: {interval}s"));
+            }
+            ui.separator();
             ui.checkbox("Debug Log Console", &mut state.show_log_console);
 
             if refresh_hz > 0.0 {
@@ -536,3 +667,21 @@ static CONSOLE_FILTERS: std::sync::OnceLock<Mutex<ConsoleFilters>> = std::sync::
 /// Startup-only preset directory override (`--presets`), consulted by the
 /// stage factory before persisted config defaults.
 static PRESET_DIR_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static INTERVAL_OVERRIDE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static TRANSITION_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static HARD_CUTS_OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static GLITCH_CUTS_OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn parse_transition_speed(s: &str) -> gviz_viz::renderer::TransitionSpeed {
+    use gviz_viz::renderer::TransitionSpeed;
+    match s.to_lowercase().as_str() {
+        "slow" => TransitionSpeed::Slow,
+        "standard" => TransitionSpeed::Standard,
+        "fast" => TransitionSpeed::Fast,
+        "random" => TransitionSpeed::Random,
+        other => other
+            .parse::<f32>()
+            .map(TransitionSpeed::Custom)
+            .unwrap_or(TransitionSpeed::Random),
+    }
+}

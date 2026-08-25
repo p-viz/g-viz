@@ -38,6 +38,8 @@ pub struct UiActions {
     pub target_fps: Option<i32>,
     /// Change FFT analysis sensitivity.
     pub sensitivity: Option<f32>,
+    /// Preset auto-advance interval in seconds (0 = disabled).
+    pub preset_interval: Option<u64>,
 }
 
 /// UI drawing callback: receives the ImGui frame UI, delta seconds, the
@@ -310,7 +312,8 @@ impl<S: Stage> Application<S> {
             // Live setting switches + persist off the render thread.
             let config_dirty = actions.vsync_mode.is_some()
                 || actions.target_fps.is_some()
-                || actions.sensitivity.is_some();
+                || actions.sensitivity.is_some()
+                || actions.preset_interval.is_some();
             if let Some(mode) = actions.vsync_mode {
                 config.vsync_mode = mode;
                 renderer.set_present_mode(PresentMode::from_config(mode));
@@ -320,6 +323,9 @@ impl<S: Stage> Application<S> {
             }
             if let Some(s) = actions.sensitivity {
                 config.sensitivity = s;
+            }
+            if let Some(secs) = actions.preset_interval {
+                config.preset_interval = secs;
             }
             if config_dirty && let Some(queue) = task_queue.as_ref() {
                 let snapshot = config.clone();

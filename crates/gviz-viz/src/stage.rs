@@ -8,11 +8,14 @@
 //! [`AudioAnalyzer`]; playback state is published for the overlay UI.
 
 use crate::analysis::AudioAnalyzer;
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, TrackMeta, scan};
+use crate::engine::beat_cuts::{BeatCutController, BeatCutMode};
 use crate::engine::state::TransientState;
+use crate::engine::state::{PlaylistState, PresetRepeatMode, PresetState, RepeatMode};
 use crate::fft::features::AudioFeatures;
 use crate::renderer::{
-    AudioTexture, RenderConfig, RenderTexture, create_audio_texture, create_render_texture,
+    AudioTexture, RenderConfig, RenderTexture, create_audio_texture, create_linear_sampler,
+    create_render_texture, create_transition_pipeline,
 };
 use crate::shaders::ShaderFormat;
 use crate::shaders::loader::discover_shaders_with_check;
@@ -23,6 +26,7 @@ use gviz_shell::stage::Stage;
 use notify::RecommendedWatcher;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Process-wide test hook set by the host binary (`--auto-switch <secs>`).
 /// Stage reads this at construction; keeps the viz crate free of env parsing.
@@ -58,6 +62,15 @@ pub struct PlaybackStatus {
     pub preset_names: Vec<String>,
     /// Last hot-reload / compile error surfaced by the registry.
     pub last_error: Option<String>,
+    /// Playlist queue (paths), published lazily like preset names.
+    pub playlist: Vec<String>,
+    /// Index of the current track within `playlist`.
+    pub playlist_index: usize,
+    pub shuffle: bool,
+    /// 0 = off, 1 = repeat all, 2 = repeat one.
+    pub repeat_mode: u8,
+    /// Preset auto-advance mode label: "Off" | "Sequential" | "Shuffle".
+    pub preset_repeat: &'static str,
 }
 
 /// UI → stage commands, consumed once per frame by [`VizStage::update`].
@@ -67,6 +80,144 @@ pub struct StageCommands {
     pub preset_dir: i32,
     /// Absolute preset selection.
     pub preset_set: Option<usize>,
+    /// Replace the playlist queue.
+    pub playlist_set: Option<Vec<String>>,
+    /// Load+play the playlist entry at this index.
+    pub playlist_play: Option<usize>,
+    pub next_track: bool,
+    pub prev_track: bool,
+    pub toggle_shuffle: bool,
+    pub cycle_repeat: bool,
+    pub toggle_preset_shuffle: bool,
+    pub cycle_preset_repeat: bool,
+}
+
+/// Construction-time tuning, resolved by the host from persisted config
+/// plus CLI overrides.
+pub struct VizConfig {
+    pub sensitivity: f32,
+    pub preset_dir: PathBuf,
+    pub dev_mode: bool,
+    /// Preset auto-advance interval (0 = disabled).
+    pub preset_interval_secs: u64,
+    pub transition_speed: crate::renderer::TransitionSpeed,
+    pub hard_cuts: bool,
+    pub glitch_cuts: bool,
+}
+
+/// Crossfade state between two presets (ported from t-viz GpuRenderer).
+struct TransitionState {
+    elapsed: f32,
+    duration: f32,
+    /// Ownership handles; the live GPU references are the views below.
+    #[allow(dead_code)]
+    old_texture: wgpu::Texture,
+    #[allow(dead_code)]
+    new_texture: wgpu::Texture,
+    old_view: wgpu::TextureView,
+    new_view: wgpu::TextureView,
+    old_effect_index: usize,
+    new_effect_index: usize,
+    transition_bind_group: wgpu::BindGroup,
+    transition_uniform_buffer: wgpu::Buffer,
+    old_is_multi_pass: bool,
+    new_is_multi_pass: bool,
+    transition_mode: u32,
+}
+
+impl TransitionState {
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        device: &wgpu::Device,
+        config: &RenderConfig,
+        transition_bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        old_effect_index: usize,
+        new_effect_index: usize,
+        duration: f32,
+        mode: u32,
+    ) -> Self {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let make = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: config.width.max(1),
+                    height: config.height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.texture_format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let old_texture = make("Transition Old Texture");
+        let new_texture = make("Transition New Texture");
+        let old_view = old_texture.create_view(&Default::default());
+        let new_view = new_texture.create_view(&Default::default());
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Transition Uniform Buffer"),
+            size: std::mem::size_of::<crate::renderer::TransitionUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Transition Bind Group"),
+            layout: transition_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&old_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&new_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        Self {
+            elapsed: 0.0,
+            duration,
+            old_texture,
+            new_texture,
+            old_view,
+            new_view,
+            old_effect_index,
+            new_effect_index,
+            transition_bind_group: bind_group,
+            transition_uniform_buffer: uniform_buffer,
+            old_is_multi_pass: false,
+            new_is_multi_pass: false,
+            transition_mode: mode,
+        }
+    }
+
+    /// Advance; returns true when the crossfade has finished.
+    fn tick(&mut self, dt: f32) -> bool {
+        self.elapsed += dt;
+        self.elapsed >= self.duration
+    }
+
+    fn progress(&self) -> f32 {
+        if self.duration <= 0.0 {
+            1.0
+        } else {
+            (self.elapsed / self.duration).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// Stage tuning shared between the overlay UI and [`VizStage`].
@@ -124,27 +275,37 @@ pub struct VizStage {
     last_error_logged: Option<String>,
     /// Frames since the published preset-name list was refreshed.
     frames_since_name_refresh: u32,
-    /// Test hook: when GVIZ_AUTO_SWITCH_SECS is set, advance one preset
-    /// every N seconds (headless smoke-testing of the full preset set).
+    /// Test hook: when `--auto-switch` is set, advance one preset every N
+    /// seconds (headless smoke-testing of the full preset set).
     auto_switch_secs: Option<f32>,
     auto_switch_accum: f32,
     frame_count: u64,
+    // ---- Playlist / preset-cycling / beat-cut orchestration (t-viz parity).
+    playlist: PlaylistState,
+    preset_state: PresetState,
+    beat_cuts: BeatCutController,
+    transition_speed: crate::renderer::TransitionSpeed,
+    transition_pipeline: wgpu::RenderPipeline,
+    transition_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    transition: Option<TransitionState>,
+    glitch_effect: Option<Box<dyn VisualEffect>>,
     links: StageLinks,
 }
 
 impl VizStage {
     /// Build the stage against the shell's swapchain format and size.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
         format: wgpu::TextureFormat,
         size: (u32, u32),
-        sensitivity: f32,
-        preset_dir: &Path,
-        dev_mode: bool,
+        cfg: VizConfig,
         links: StageLinks,
     ) -> Self {
+        let sensitivity = cfg.sensitivity;
+        let preset_dir = cfg.preset_dir.clone();
+        let dev_mode = cfg.dev_mode;
         let device = Arc::new(device);
         let render_config = RenderConfig {
             width: size.0.max(1),
@@ -152,7 +313,7 @@ impl VizStage {
             grid_width: 16,
             grid_height: 16,
             texture_format: format,
-            transition_speed: crate::renderer::TransitionSpeed::Standard,
+            transition_speed: cfg.transition_speed.clone(),
             grid_refresh_rate: 60,
             enable_profiling: false,
         };
@@ -170,8 +331,36 @@ impl VizStage {
         let audio_texture_isf_fft = create_audio_texture(&device);
         let audio_texture_isf_wave = create_audio_texture(&device);
 
+        // Transition infrastructure + glitch-cut overlay effect.
+        let sampler = create_linear_sampler(&device);
+        let (transition_pipeline, transition_bgl) = create_transition_pipeline(&device, format);
+        let glitch_effect = if cfg.glitch_cuts {
+            let mut g = crate::vis::glitch::GlitchCutEffect::new();
+            g.init(&device, &render_config);
+            Some(Box::new(g) as Box<dyn VisualEffect>)
+        } else {
+            None
+        };
+
+        // Beat-cut controller mirrors t-viz precedence: glitch > hard > off.
+        let beat_mode = if cfg.glitch_cuts {
+            BeatCutMode::GlitchCut
+        } else if cfg.hard_cuts {
+            BeatCutMode::HardCut
+        } else {
+            BeatCutMode::Off
+        };
+
+        let preset_state = PresetState {
+            preset_interval: Duration::from_secs(cfg.preset_interval_secs),
+            ..PresetState::default()
+        };
+
         let transient: Arc<Mutex<TransientState>> = Arc::new(Mutex::new(TransientState::default()));
-        let registry = Arc::new(Mutex::new(Some(Self::build_registry(preset_dir, dev_mode))));
+        let registry = Arc::new(Mutex::new(Some(Self::build_registry(
+            &preset_dir,
+            dev_mode,
+        ))));
 
         // Dev mode: watch the preset tree and recompile on change.
         let mut watcher = None;
@@ -186,7 +375,7 @@ impl VizStage {
                 },
                 None,
             );
-            match crate::shaders::watch_shader_directory(preset_dir, handler) {
+            match crate::shaders::watch_shader_directory(&preset_dir, handler) {
                 Ok((w, _handle)) => {
                     gviz_shell::logger::info(format!(
                         "Hot-reload: watching {}",
@@ -228,23 +417,38 @@ impl VizStage {
             auto_switch_secs: Self::env_auto_switch_secs(),
             auto_switch_accum: 0.0,
             frame_count: 0,
+            playlist: PlaylistState::default(),
+            preset_state,
+            beat_cuts: BeatCutController::new(beat_mode),
+            transition_speed: cfg.transition_speed.clone(),
+            transition_pipeline,
+            transition_bgl,
+            sampler,
+            transition: None,
+            glitch_effect,
             links,
         };
 
-        // Warm the first preset.
+        // Warm the first preset and sync the preset-state totals.
         let active = stage.registry_owned(|reg| reg.active_index());
         stage.apply_activation(active);
+        stage.sync_preset_totals();
         let (name, count) = stage.registry_owned(|reg| (reg.active_name().to_string(), reg.len()));
         gviz_shell::logger::info(format!(
             "VizStage: '{name}' ready at {}x{} ({format:?}); {count} presets registered",
             stage.width, stage.height
         ));
         gviz_shell::logger::info(format!(
-            "VizStage: auto-switch armed = {:?}",
-            stage.auto_switch_secs
+            "VizStage: auto-switch armed = {:?}; beat-cuts = {beat_mode:?}; auto-advance = {}s",
+            stage.auto_switch_secs, cfg.preset_interval_secs
         ));
         stage.prefetch_neighbors();
         stage
+    }
+
+    /// Keep `preset_state.total_presets` in sync with the registry.
+    fn sync_preset_totals(&mut self) {
+        self.preset_state.total_presets = self.registry_owned(|reg| reg.len());
     }
 
     /// Build a fresh registry: built-ins plus external discovery.
@@ -392,16 +596,199 @@ impl VizStage {
         self.apply_activation(target);
     }
 
-    /// Apply pending UI preset commands.
+    /// Central preset switch: instant (beat cuts) or crossfaded (manual /
+    /// auto-advance). Compiles the target first; a failed compile cancels.
+    fn switch_preset_to(&mut self, idx: usize, transitioned: bool) {
+        let old = self.registry_owned(|reg| reg.active_index());
+        if idx == old {
+            return;
+        }
+
+        // Compile eagerly so failures never start a crossfade into blackness.
+        let config = self.render_config();
+        let device = Arc::clone(&self.device);
+        let compile_ok = self.registry_owned(|reg| {
+            reg.activate(idx);
+            reg.get_or_compile_effect(idx, &device, &config).is_ok()
+        });
+        if !compile_ok {
+            gviz_shell::logger::error(format!(
+                "Switch to preset {idx} aborted (compile failed); staying on {old}"
+            ));
+            self.registry_owned(|reg| reg.activate(old));
+            return;
+        }
+
+        self.preset_state.current_preset = idx;
+        self.preset_state.last_preset_advance = Instant::now();
+
+        if !transitioned {
+            return;
+        }
+
+        let duration_s = self.transition_speed.transition_duration_ms() / 1000.0;
+        let mode = rand::random::<u32>() % 8;
+        let mut t = TransitionState::begin(
+            &self.device,
+            &config,
+            &self.transition_bgl,
+            &self.sampler,
+            old,
+            idx,
+            duration_s,
+            mode,
+        );
+        let device = Arc::clone(&self.device);
+        let mut guard = self.registry.lock().expect("registry mutex poisoned");
+        if let Some(reg) = guard.as_mut() {
+            if let Ok(e) = reg.get_or_compile_effect(t.new_effect_index, &device, &config) {
+                t.new_is_multi_pass = e.is_multi_pass();
+            }
+            if let Ok(e) = reg.get_or_compile_effect(t.old_effect_index, &device, &config) {
+                t.old_is_multi_pass = e.is_multi_pass();
+            }
+        }
+        drop(guard);
+        gviz_shell::logger::info(format!(
+            "Transition: '{}' -> '{}' ({duration_s:.2}s, mode {mode})",
+            self.registry_owned(|reg| reg.presets[old % reg.presets.len()].name.clone()),
+            self.registry_owned(|reg| reg.presets[idx % reg.presets.len()].name.clone()),
+        ));
+        self.transition = Some(t);
+    }
+
+    /// Load `path` into the shared engine and start playback, updating both
+    /// internal playlist bookkeeping and the published status snapshot.
+    fn load_and_play(&mut self, path: &str) {
+        let mut engine = self
+            .links
+            .audio
+            .lock()
+            .expect("audio engine mutex poisoned");
+        match engine.load(path) {
+            Ok(format) => {
+                let meta = engine.get_track_meta();
+                let label = Self::track_label(&meta, path);
+                let duration = scan::duration_from_format(&format).map(|d| d.as_secs_f64());
+                if let Err(e) = engine.play() {
+                    gviz_shell::logger::error(format!("Failed to start playback: {e}"));
+                } else {
+                    gviz_shell::logger::info(format!("Loaded: {label} ({})", format.codec_name));
+                }
+                if let Some(i) = self.playlist.playlist.iter().position(|p| p == path) {
+                    self.playlist.current_track_index = i;
+                }
+                self.playlist.current_file = Some(path.to_string());
+                self.playlist.track_duration = scan::duration_from_format(&format);
+                self.playlist.track_format = Some(format.clone());
+                self.playlist.track_meta = meta.clone();
+
+                let mut status = self.links.status.lock().expect("status mutex poisoned");
+                *status = PlaybackStatus {
+                    playing: engine.is_playing(),
+                    elapsed: 0.0,
+                    duration,
+                    track: label,
+                    codec: format.codec_name.clone(),
+                    sample_rate: format.sample_rate,
+                    source: Source::File,
+                    ..PlaybackStatus::default()
+                };
+                status.playlist_index = self.playlist.current_track_index;
+            }
+            Err(e) => gviz_shell::logger::error(format!("Failed to load '{path}': {e}")),
+        }
+    }
+
+    fn track_label(meta: &Option<TrackMeta>, path: &str) -> String {
+        if let Some(meta) = meta
+            && !meta.title.is_empty()
+        {
+            return meta.title.clone();
+        }
+        Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string())
+    }
+
+    /// Apply pending UI commands (presets, playlist, transport toggles).
     fn consume_commands(&mut self) {
-        let (dir, set) = {
-            let Ok(mut commands) = self.links.commands.lock() else {
+        let cmds = {
+            let Ok(mut c) = self.links.commands.lock() else {
                 return;
             };
-            let dir = commands.preset_dir;
-            commands.preset_dir = 0;
-            (dir, commands.preset_set.take())
+            (
+                c.preset_dir,
+                c.preset_set.take(),
+                c.playlist_set.take(),
+                c.playlist_play.take(),
+                std::mem::take(&mut c.next_track),
+                std::mem::take(&mut c.prev_track),
+                std::mem::take(&mut c.toggle_shuffle),
+                std::mem::take(&mut c.cycle_repeat),
+                std::mem::take(&mut c.toggle_preset_shuffle),
+                std::mem::take(&mut c.cycle_preset_repeat),
+            )
         };
+        let (
+            dir,
+            set,
+            playlist_set,
+            playlist_play,
+            next_t,
+            prev_t,
+            tog_shuf,
+            cyc_rep,
+            tog_pshuf,
+            cyc_prep,
+        ) = cmds;
+
+        if let Some(files) = playlist_set {
+            self.playlist.set_playlist(files);
+            gviz_shell::logger::info(format!(
+                "Playlist set: {} track(s)",
+                self.playlist.playlist.len()
+            ));
+        }
+        if let Some(i) = playlist_play
+            && let Some(path) = self.playlist.playlist.get(i).cloned()
+        {
+            self.playlist.current_track_index = i;
+            self.load_and_play(&path);
+        }
+        if next_t || prev_t {
+            let next = if prev_t {
+                self.playlist.previous_track()
+            } else {
+                self.playlist.next_track()
+            };
+            if let Some(path) = next {
+                if let Ok(mut e) = self.links.audio.lock() {
+                    e.stop();
+                }
+                self.load_and_play(&path);
+            } else {
+                gviz_shell::logger::info("End of playlist");
+                if let Ok(mut e) = self.links.audio.lock() {
+                    e.stop();
+                }
+            }
+        }
+        if tog_shuf {
+            self.playlist.toggle_shuffle();
+            gviz_shell::logger::info(format!("Shuffle: {}", self.playlist.shuffle));
+        }
+        if cyc_rep {
+            self.playlist.cycle_repeat();
+            gviz_shell::logger::info(format!("Repeat: {:?}", self.playlist.repeat_mode));
+        }
+        if tog_pshuf {
+            self.preset_state.toggle_preset_shuffle();
+        }
+        if cyc_prep {
+            self.preset_state.cycle_preset_repeat();
+        }
 
         if dir != 0 || set.is_some() {
             let (len, current) = self.registry_owned(|reg| (reg.len(), reg.active_index()));
@@ -411,11 +798,84 @@ impl VizStage {
                 (current as i32 + dir).rem_euclid(len.max(1) as i32) as usize
             };
             if target != current && len > 0 {
-                self.apply_activation(target);
+                self.switch_preset_to(target, true);
                 self.prefetch_neighbors();
             }
         }
     }
+
+    /// Auto-advance presets, beat cuts, and track-end advance (t-viz parity).
+    fn tick_playback_automation(&mut self, delta: f32) {
+        self.sync_preset_totals();
+
+        let is_beat = self.analyzer.last_beat();
+        let playing = self.links.status.lock().map(|s| s.playing).unwrap_or(false);
+
+        // Preset auto-advance (only while audio plays).
+        let interval = self.preset_state.preset_interval;
+        if playing
+            && !interval.is_zero()
+            && self.preset_state.preset_repeat_mode != PresetRepeatMode::Off
+            && self.preset_state.total_presets > 1
+            && self.preset_state.last_preset_advance.elapsed() >= interval
+        {
+            self.preset_state.cycle_preset_with_shuffle();
+            let target = self.preset_state.current_preset;
+            gviz_shell::logger::info(format!("Auto-advanced to preset {target}"));
+            self.switch_preset_to(target, true);
+            self.prefetch_neighbors();
+        }
+
+        // Beat-detection cuts.
+        if self.beat_cuts.mode != BeatCutMode::Off
+            && let Some((preset, mode)) = self.beat_cuts.tick(
+                Duration::from_secs_f32(delta),
+                is_beat,
+                self.preset_state.total_presets,
+            )
+        {
+            gviz_shell::logger::info(format!("{mode:?} to preset {preset}"));
+            self.switch_preset_to(preset, false);
+            self.prefetch_neighbors();
+        }
+
+        // Track-end auto-advance / pause. Gated on `playing` so a latched
+        // track_ended flag can't re-trigger after we stop.
+        if playing
+            && self.source_is_file()
+            && self
+                .links
+                .audio
+                .lock()
+                .map(|e| e.track_ended())
+                .unwrap_or(false)
+        {
+            match self.playlist.next_track() {
+                Some(next_path) => {
+                    gviz_shell::logger::info("Track ended - advancing to next track");
+                    if let Ok(mut e) = self.links.audio.lock() {
+                        e.stop();
+                    }
+                    self.load_and_play(&next_path);
+                }
+                None => {
+                    gviz_shell::logger::info("No more tracks in playlist - pausing playback");
+                    if let Ok(mut e) = self.links.audio.lock() {
+                        e.stop();
+                    }
+                }
+            }
+        }
+    }
+
+    fn source_is_file(&self) -> bool {
+        self.links
+            .status
+            .lock()
+            .map(|s| s.source == Source::File)
+            .unwrap_or(false)
+    }
+
     /// Resolve the active effect reference (compile-on-demand) or `None` on
     /// failure. The registry lock guard must be held by the caller.
     fn resolve_effect<'a>(
@@ -450,6 +910,7 @@ impl Stage for VizStage {
         self.sync_settings();
         self.consume_commands();
         self.tick_auto_switch(delta);
+        self.tick_playback_automation(delta);
 
         {
             let mut engine = self
@@ -497,14 +958,27 @@ impl Stage for VizStage {
             status.preset_name = name;
             status.preset_index = idx;
             status.preset_count = count;
-            // Refresh the (potentially huge) name list lazily: on preset-count
+            // Refresh the (potentially huge) name lists lazily: on length
             // change or every ~5 s, not every frame.
             self.frames_since_name_refresh += 1;
             if status.preset_names.len() != count || self.frames_since_name_refresh >= 300 {
                 status.preset_names =
                     self.registry_owned(|reg| reg.presets.iter().map(|p| p.name.clone()).collect());
+                status.playlist = self.playlist.playlist.clone();
+                status.playlist_index = self.playlist.current_track_index;
                 self.frames_since_name_refresh = 0;
             }
+            status.shuffle = self.playlist.shuffle;
+            status.repeat_mode = match self.playlist.repeat_mode {
+                RepeatMode::Off => 0,
+                RepeatMode::RepeatAll => 1,
+                RepeatMode::RepeatOne => 2,
+            };
+            status.preset_repeat = match self.preset_state.preset_repeat_mode {
+                PresetRepeatMode::Off => "Off",
+                PresetRepeatMode::Sequential => "Sequential",
+                PresetRepeatMode::Shuffle => "Shuffle",
+            };
             if let Ok(mut state) = self.transient.lock() {
                 if state.hot_reload_error_frames_remaining > 0 {
                     state.hot_reload_error_frames_remaining -= 1;
@@ -524,7 +998,9 @@ impl Stage for VizStage {
         // ---- Multi-pass determination + feedback ping-pong (t-viz parity).
         let config = self.render_config();
         let device = Arc::clone(&self.device);
-        let use_multi_pass = {
+        let use_multi_pass = if let Some(t) = &self.transition {
+            t.new_is_multi_pass
+        } else {
             let mut guard = self.registry.lock().expect("registry mutex poisoned");
             Self::resolve_effect(&mut guard, &device, &config)
                 .map(|effect| effect.is_multi_pass())
@@ -564,68 +1040,222 @@ impl Stage for VizStage {
         );
 
         // ---- Update → bind → render into the scene target.
+        //
+        // Transition branch mirrors t-viz GpuRenderer::render_frame: both
+        // presets render into their own textures each frame, then a
+        // transition pass composites them into the scene target.
+        let mut clear_transition = false;
         {
             let at_view = &self.audio_texture.view;
             let at_fft_view = &self.audio_texture_isf_fft.view;
             let at_wave_view = &self.audio_texture_isf_wave.view;
 
             let mut guard = self.registry.lock().expect("registry mutex poisoned");
-            match Self::resolve_effect(&mut guard, &device, &config) {
-                Some(effect) => {
+
+            if let Some(mut t) = self.transition.take() {
+                let done = t.tick(self.last_delta);
+                let old_index = t.old_effect_index;
+                let new_index = t.new_effect_index;
+
+                fn render_into(
+                    encoder: &mut wgpu::CommandEncoder,
+                    stage: &VizStage,
+                    guard: &mut Option<EffectRegistry>,
+                    config: &RenderConfig,
+                    index: usize,
+                    target_view: &wgpu::TextureView,
+                ) -> bool {
+                    // Compile the requested index explicitly (the registry's
+                    // active index is the crossfade target, not necessarily
+                    // this side).
+                    let reg = match guard.as_mut() {
+                        Some(reg) => reg,
+                        None => return false,
+                    };
+                    let effect = match reg.get_or_compile_effect(index, &stage.device, config) {
+                        Ok(effect) => effect,
+                        Err(e) => {
+                            gviz_shell::logger::error(format!(
+                                "Transition side {index} failed: {e}"
+                            ));
+                            return false;
+                        }
+                    };
                     effect.update(
-                        &self.queue,
-                        &self.features,
-                        self.time,
-                        self.last_delta,
-                        (self.width, self.height),
+                        &stage.queue,
+                        &stage.features,
+                        stage.time,
+                        stage.last_delta,
+                        (stage.width, stage.height),
                     );
                     effect.bind_textures(
-                        &self.device,
-                        at_view,
-                        at_fft_view,
-                        at_wave_view,
-                        &self.feedback_target.view,
-                        &self.intermediate_target.view,
+                        &stage.device,
+                        &stage.audio_texture.view,
+                        &stage.audio_texture_isf_fft.view,
+                        &stage.audio_texture_isf_wave.view,
+                        &stage.feedback_target.view,
+                        &stage.intermediate_target.view,
                     );
                     if let Some(graph) = effect.render_graph() {
-                        let external_textures = [("audio".to_string(), at_view)];
+                        let external_textures = [("audio".to_string(), &stage.audio_texture.view)];
                         graph.execute_with_callback(
                             encoder,
-                            &self.scene_target.view,
+                            target_view,
                             &external_textures,
-                            &self.features,
+                            &stage.features,
                             |enc: &mut wgpu::CommandEncoder, node_name: &str| {
                                 if node_name == "Composite Pass" && effect.is_milkdrop() {
-                                    effect.render_blurs(enc, &self.device);
+                                    effect.render_blurs(enc, &stage.device);
                                 }
                             },
                         );
                     } else {
                         effect.render(
                             encoder,
-                            &self.scene_target.view,
-                            Some(&self.intermediate_target.view),
-                            Some(&self.feedback_target.view),
+                            target_view,
+                            Some(&stage.intermediate_target.view),
+                            Some(&stage.feedback_target.view),
                         );
                     }
+                    true
                 }
-                None => {
-                    self.fallback.update(
-                        &self.queue,
-                        &self.features,
-                        self.time,
-                        self.last_delta,
+                let old_ok =
+                    render_into(encoder, self, &mut guard, &config, old_index, &t.old_view);
+                let new_ok = old_ok
+                    && render_into(encoder, self, &mut guard, &config, new_index, &t.new_view);
+
+                if old_ok && new_ok {
+                    let uniforms = crate::renderer::TransitionUniforms::new(
+                        t.progress(),
+                        t.transition_mode,
                         (self.width, self.height),
                     );
-                    self.fallback
-                        .render(encoder, &self.scene_target.view, None, None);
+                    self.queue.write_buffer(
+                        &t.transition_uniform_buffer,
+                        0,
+                        bytemuck::cast_slice(&[uniforms]),
+                    );
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("Transition Pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.scene_target.view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&self.transition_pipeline);
+                        pass.set_bind_group(0, &t.transition_bind_group, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+                    if done {
+                        clear_transition = true;
+                    }
+                } else {
+                    // A side failed to compile: abort the crossfade. The
+                    // registry already sits on the new preset; keep whatever
+                    // the normal path renders next frame.
+                    gviz_shell::logger::warning("Transition aborted (compile failure)");
+                    clear_transition = true;
+                }
+                if !clear_transition {
+                    // Keep crossfading next frame.
+                    self.transition = Some(t);
+                }
+            } else {
+                match Self::resolve_effect(&mut guard, &device, &config) {
+                    Some(effect) => {
+                        effect.update(
+                            &self.queue,
+                            &self.features,
+                            self.time,
+                            self.last_delta,
+                            (self.width, self.height),
+                        );
+                        effect.bind_textures(
+                            &self.device,
+                            at_view,
+                            at_fft_view,
+                            at_wave_view,
+                            &self.feedback_target.view,
+                            &self.intermediate_target.view,
+                        );
+                        if let Some(graph) = effect.render_graph() {
+                            let external_textures = [("audio".to_string(), at_view)];
+                            graph.execute_with_callback(
+                                encoder,
+                                &self.scene_target.view,
+                                &external_textures,
+                                &self.features,
+                                |enc: &mut wgpu::CommandEncoder, node_name: &str| {
+                                    if node_name == "Composite Pass" && effect.is_milkdrop() {
+                                        effect.render_blurs(enc, &self.device);
+                                    }
+                                },
+                            );
+                        } else {
+                            effect.render(
+                                encoder,
+                                &self.scene_target.view,
+                                Some(&self.intermediate_target.view),
+                                Some(&self.feedback_target.view),
+                            );
+                        }
+                    }
+                    None => {
+                        self.fallback.update(
+                            &self.queue,
+                            &self.features,
+                            self.time,
+                            self.last_delta,
+                            (self.width, self.height),
+                        );
+                        self.fallback
+                            .render(encoder, &self.scene_target.view, None, None);
+                    }
                 }
             }
+        }
+
+        if clear_transition {
+            self.transition = None;
         }
 
         // ---- Multi-pass feedback rotation after render (t-viz parity).
         if use_multi_pass {
             std::mem::swap(&mut self.feedback_target, &mut self.intermediate_target);
+        }
+
+        // ---- Glitch-cut overlay (decrunching) while the cut timer runs.
+        if self.beat_cuts.glitch_timer.is_some()
+            && let Some(glitch) = self.glitch_effect.as_mut()
+        {
+            glitch.update(
+                &self.queue,
+                &self.features,
+                self.time,
+                self.last_delta,
+                (self.width, self.height),
+            );
+            if let Some(graph) = glitch.render_graph() {
+                let external_textures: [(String, &wgpu::TextureView); 0] = [];
+                graph.execute(
+                    encoder,
+                    &self.scene_target.view,
+                    &external_textures,
+                    &self.features,
+                );
+            } else {
+                glitch.render(encoder, &self.scene_target.view, None, None);
+            }
         }
 
         // ---- Composite: same-format, same-size copy into the swapchain.
