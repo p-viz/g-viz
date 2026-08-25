@@ -8,7 +8,11 @@
 pub mod bind_group;
 pub mod effect_trait;
 pub mod equaliser_bars;
+pub mod glitch;
 pub mod layout_entries;
+pub mod spectrogram;
 
 pub use effect_trait::VisualEffect;
 pub use equaliser_bars::EqualiserBarsEffect;
+pub use glitch::GlitchCutEffect;
+pub use spectrogram::SpectrogramEffect;

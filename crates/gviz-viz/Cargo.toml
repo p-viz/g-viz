@@ -14,6 +14,19 @@ bytemuck = { workspace = true }
 rand = { workspace = true }
 rustfft = { workspace = true }
 
+# FFT
+realfft = "3"
+
+# Audio pipeline
+symphonia = { version = "0.6", features = ["mp3", "flac", "ogg", "wav", "isomp4", "aac"] }
+cpal = "0.17"
+ringbuf = "0.4"
+rubato = "2"
+audioadapter-buffers = "3"
+
+# Logging (events route through the `log` feature into the shell's ring)
+tracing = { version = "0.1", features = ["log"] }
+
 # Shell (Stage trait)
 gviz-shell = { workspace = true }
 

@@ -1,87 +1,384 @@
 //! g-viz application entry point.
 //!
 //! Wires the shell's window/ImGui loop to the visualization stage and draws
-//! the overlay UI: a status window plus the ring-buffer log console.
+//! the overlay UI: transport controls, preset browser, settings and the
+//! ring-buffer log console. Media loads via the path field or by dropping
+//! files onto the window.
 
 use anyhow::Result;
 use dear_imgui_rs::{Condition, Ui};
 use gviz_shell::app::{Application, UiActions};
+use gviz_shell::config::Config;
 use gviz_shell::logger::{self, LogLevel};
-use gviz_viz::stage::VizStage;
+use gviz_viz::audio::{AudioEngine, TrackMeta, scan};
+use gviz_viz::stage::{PlaybackStatus, Source, StageCommands, StageLinks, StageSettings, VizStage};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Overlay UI state shared between frames.
-#[derive(Default)]
 struct OverlayState {
     show_log_console: bool,
+    media_path: String,
 }
 
-const PRESET_NAME: &str = "Equaliser Bars";
+/// Handles shared between the UI closure and the stage.
+#[derive(Clone)]
+struct Shared {
+    audio: Arc<Mutex<AudioEngine>>,
+    status: Arc<Mutex<PlaybackStatus>>,
+    settings: Arc<Mutex<StageSettings>>,
+    commands: Arc<Mutex<StageCommands>>,
+}
+
+impl Shared {
+    fn links(&self) -> StageLinks {
+        StageLinks {
+            audio: Arc::clone(&self.audio),
+            status: Arc::clone(&self.status),
+            settings: Arc::clone(&self.settings),
+            commands: Arc::clone(&self.commands),
+        }
+    }
+}
+
+fn track_label(meta: &Option<TrackMeta>, path: &str) -> String {
+    if let Some(meta) = meta
+        && !meta.title.is_empty()
+    {
+        return meta.title.clone();
+    }
+    std::path::Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Load `path` into the engine and start playback, updating status.
+fn load_and_play(shared: &Shared, path: &str) {
+    let mut engine = shared.audio.lock().expect("audio engine mutex poisoned");
+    match engine.load(path) {
+        Ok(format) => {
+            let meta = engine.get_track_meta();
+            let label = track_label(&meta, path);
+            let duration = scan::duration_from_format(&format).map(|d| d.as_secs_f64());
+            if let Err(e) = engine.play() {
+                logger::error(format!("Failed to start playback: {e}"));
+            } else {
+                logger::info(format!("Loaded: {label} ({})", format.codec_name));
+            }
+            let mut status = shared.status.lock().expect("status mutex poisoned");
+            *status = PlaybackStatus {
+                playing: engine.is_playing(),
+                elapsed: 0.0,
+                duration,
+                track: label,
+                codec: format.codec_name.clone(),
+                sample_rate: format.sample_rate,
+                source: Source::File,
+                ..PlaybackStatus::default()
+            };
+        }
+        Err(e) => logger::error(format!("Failed to load '{path}': {e}")),
+    }
+}
+
+fn seek_to(shared: &Shared, seconds: f64) {
+    let mut engine = shared.audio.lock().expect("audio engine mutex poisoned");
+    if let Err(e) = engine.seek(Duration::from_secs_f64(seconds.max(0.0))) {
+        logger::warning(format!("Seek failed: {e}"));
+    } else if let Ok(mut status) = shared.status.lock() {
+        status.elapsed = seconds.max(0.0);
+    }
+}
+
+fn fmt_time(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
 
 fn main() -> Result<()> {
-    let state = Arc::new(Mutex::new(OverlayState::default()));
+    let shared = Shared {
+        audio: Arc::new(Mutex::new(AudioEngine::new())),
+        status: Arc::new(Mutex::new(PlaybackStatus::default())),
+        settings: Arc::new(Mutex::new(StageSettings::default())),
+        commands: Arc::new(Mutex::new(StageCommands::default())),
+    };
 
-    let draw_state = Arc::clone(&state);
-    let draw_ui = Box::new(move |ui: &Ui, _delta: f32, refresh_hz: f32| -> UiActions {
-        let mut state = draw_state.lock().expect("overlay state mutex poisoned");
-        let mut actions = UiActions::default();
-
-        ui.window("g-viz")
-            .size([340.0, 0.0], Condition::FirstUseEver)
-            .build(|| {
-                ui.text(format!("Preset: {PRESET_NAME}"));
-                ui.text("(spike: synthetic spectrum — audio lands in phase 1)");
-                ui.separator();
-
-                let framerate = ui.io().framerate();
-                if framerate > 0.0 {
-                    ui.text(format!(
-                        "{:.3} ms/frame ({:.1} FPS)",
-                        1000.0 / framerate,
-                        framerate
-                    ));
-                } else {
-                    ui.text("calculating FPS...");
-                }
-                if refresh_hz > 0.0 {
-                    ui.text(format!("Display refresh: {refresh_hz:.1} Hz"));
-                }
-
-                ui.separator();
-                const VSYNC_ITEMS: [&str; 3] = [
-                    "Standard VSync (FIFO)",
-                    "Fast VSync (Mailbox)",
-                    "VSync Off (Immediate)",
-                ];
-                // Spike: vsync selection is reported back but not persisted
-                // yet; config wiring joins with the settings panels.
-                let mut selected = 1usize;
-                if ui.combo("VSync Mode", &mut selected, &VSYNC_ITEMS, |item: &&str| {
-                    std::borrow::Cow::from(*item)
-                }) {
-                    actions.vsync_mode = Some(selected as i32);
-                }
-
-                ui.separator();
-                ui.checkbox("Debug Log Console", &mut state.show_log_console);
-            });
-
-        if state.show_log_console {
-            draw_log_console(ui, &mut state.show_log_console);
-        }
-
-        actions
+    let overlay = Mutex::new(OverlayState {
+        show_log_console: false,
+        media_path: String::new(),
     });
 
-    let stage_factory =
-        Box::new(|device, queue, format, size| Ok(VizStage::new(device, queue, format, size)));
+    let draw_shared = shared.clone();
+    let draw_ui = Box::new(
+        move |ui: &Ui, _delta: f32, refresh_hz: f32, config: &Config| -> UiActions {
+            let mut actions = UiActions::default();
+            let mut state = overlay.lock().expect("overlay mutex poisoned");
+            let status_snapshot = draw_shared
+                .status
+                .lock()
+                .expect("status mutex poisoned")
+                .clone();
+
+            draw_transport_window(ui, &draw_shared, &mut state, &status_snapshot);
+            draw_settings_window(
+                ui,
+                &draw_shared,
+                &mut state,
+                config,
+                refresh_hz,
+                &status_snapshot,
+                &mut actions,
+            );
+            if state.show_log_console {
+                draw_log_console(ui, &mut state.show_log_console);
+            }
+
+            actions
+        },
+    );
+
+    let stage_links = shared.links();
+    let stage_factory = Box::new(move |device, queue, format, size, config: &Config| {
+        Ok(VizStage::new(
+            device,
+            queue,
+            format,
+            size,
+            config.sensitivity,
+            stage_links,
+        ))
+    });
+
+    // Files dropped onto the window load immediately.
+    let drop_shared = shared.clone();
+    let on_drop = Box::new(move |path: &str| {
+        load_and_play(&drop_shared, path);
+    });
+
+    // Optional initial media: gviz [--media <path>]
+    let mut args = std::env::args().skip(1);
+    let mut pending_media: Option<String> = None;
+    while let Some(arg) = args.next() {
+        if arg == "--media" {
+            pending_media = args.next();
+        }
+    }
+    if let Some(path) = pending_media {
+        logger::info("Loading media from command line");
+        load_and_play(&shared, &path);
+    }
 
     logger::info("g-viz starting");
     let mut app = Application::new(stage_factory, draw_ui)?;
+    app.set_on_file_drop(on_drop);
     let result = app.run();
     // Ordered teardown regardless of loop outcome.
     app.shutdown();
     result
+}
+
+// ---------------------------------------------------------------------------
+// Transport window
+// ---------------------------------------------------------------------------
+
+fn draw_transport_window(
+    ui: &Ui,
+    shared: &Shared,
+    state: &mut OverlayState,
+    status: &PlaybackStatus,
+) {
+    ui.window("Transport")
+        .size([420.0, 0.0], Condition::FirstUseEver)
+        .build(|| {
+            let source_label = match status.source {
+                Source::File => "File",
+                Source::Loopback => "Loopback",
+                Source::Mic => "Mic",
+                Source::None => "Idle",
+            };
+            ui.text(format!("[{source_label}] {}", status.track));
+            ui.text(format!(
+                "{} / {}   {} Hz{}",
+                fmt_time(status.elapsed),
+                status
+                    .duration
+                    .map(fmt_time)
+                    .unwrap_or_else(|| "--:--".to_string()),
+                status.sample_rate,
+                if status.playing { "  >" } else { "" }
+            ));
+
+            ui.separator();
+
+            // Seek slider — commits on release (deactivated-after-edit).
+            let max = status.duration.unwrap_or(0.0).max(1.0) as f32;
+            let mut v = status.elapsed as f32;
+            ui.slider_f32("Seek", &mut v, 0.0, max);
+            if ui.is_item_deactivated_after_edit() {
+                seek_to(shared, v as f64);
+            }
+
+            if ui.button(if status.playing { "Pause" } else { "Play" }) {
+                let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                if status.playing {
+                    engine.pause();
+                } else if let Err(e) = engine.play() {
+                    logger::warning(format!("Play failed: {e}"));
+                }
+            }
+            ui.same_line();
+            if ui.button("-5s") {
+                seek_to(shared, status.elapsed - 5.0);
+            }
+            ui.same_line();
+            if ui.button("+5s") {
+                seek_to(shared, status.elapsed + 5.0);
+            }
+            ui.same_line();
+            if ui.button("Stop") {
+                let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                engine.stop();
+            }
+
+            ui.separator();
+
+            ui.set_next_item_width(-70.0);
+            let mut path = state.media_path.clone();
+            if ui.input_text("##media_path", &mut path).build() {
+                state.media_path = path;
+            }
+            ui.same_line();
+            if ui.button("Load") && !state.media_path.is_empty() {
+                load_and_play(shared, &state.media_path);
+            }
+
+            if ui.button("Loopback") {
+                let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                match engine.start_loopback() {
+                    Ok(()) => {
+                        logger::info("Loopback capture started");
+                        if let Ok(mut status) = shared.status.lock() {
+                            *status = PlaybackStatus {
+                                playing: true,
+                                source: Source::Loopback,
+                                track: "System Audio".to_string(),
+                                sample_rate: engine.sample_rate(),
+                                ..PlaybackStatus::default()
+                            };
+                        }
+                    }
+                    Err(e) => logger::error(format!("Loopback failed: {e}")),
+                }
+            }
+            ui.same_line();
+            if ui.button("Mic") {
+                let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                match engine.start_mic_input() {
+                    Ok(()) => {
+                        logger::info("Microphone capture started");
+                        if let Ok(mut status) = shared.status.lock() {
+                            *status = PlaybackStatus {
+                                playing: true,
+                                source: Source::Mic,
+                                track: "Microphone".to_string(),
+                                sample_rate: engine.sample_rate(),
+                                ..PlaybackStatus::default()
+                            };
+                        }
+                    }
+                    Err(e) => logger::error(format!("Mic input failed: {e}")),
+                }
+            }
+
+            ui.separator();
+            ui.text("Drop an audio file onto the window to play it.");
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Preset browser + settings window
+// ---------------------------------------------------------------------------
+
+fn draw_settings_window(
+    ui: &Ui,
+    shared: &Shared,
+    state: &mut OverlayState,
+    config: &Config,
+    refresh_hz: f32,
+    status: &PlaybackStatus,
+    actions: &mut UiActions,
+) {
+    ui.window("Presets && Settings")
+        .size([340.0, 0.0], Condition::FirstUseEver)
+        .build(|| {
+            ui.text(format!(
+                "Preset {} of {}: {}",
+                status.preset_index + 1,
+                status.preset_count.max(1),
+                if status.preset_name.is_empty() {
+                    "(loading)"
+                } else {
+                    &status.preset_name
+                }
+            ));
+
+            if ui.button("< Prev Preset")
+                && let Ok(mut commands) = shared.commands.lock()
+            {
+                commands.preset_dir -= 1;
+            }
+            ui.same_line();
+            if ui.button("Next Preset >")
+                && let Ok(mut commands) = shared.commands.lock()
+            {
+                commands.preset_dir += 1;
+            }
+
+            ui.separator();
+
+            const VSYNC_ITEMS: [&str; 3] = [
+                "Standard VSync (FIFO)",
+                "Fast VSync (Mailbox)",
+                "VSync Off (Immediate)",
+            ];
+            let mut selected = (config.vsync_mode.clamp(0, VSYNC_ITEMS.len() as i32 - 1)) as usize;
+            if ui.combo("VSync Mode", &mut selected, &VSYNC_ITEMS, |item: &&str| {
+                std::borrow::Cow::from(*item)
+            }) {
+                actions.vsync_mode = Some(selected as i32);
+            }
+
+            let fps_format: dear_imgui_rs::NumericFormat<i32> = if config.target_fps == 0 {
+                "%d".try_into().expect("valid numeric format")
+            } else {
+                "%d FPS".try_into().expect("valid numeric format")
+            };
+            let mut fps = config.target_fps;
+            ui.slider_config("Target FPS Cap", 0, 360)
+                .display_format(fps_format)
+                .build(&mut fps);
+            if ui.is_item_deactivated_after_edit() {
+                actions.target_fps = Some(fps);
+            }
+
+            let mut sensitivity = config.sensitivity;
+            ui.slider_f32("FFT Sensitivity", &mut sensitivity, 0.1, 3.0);
+            if ui.is_item_deactivated_after_edit() {
+                actions.sensitivity = Some(sensitivity);
+                if let Ok(mut settings) = shared.settings.lock() {
+                    settings.sensitivity = sensitivity;
+                }
+                logger::info(format!("Sensitivity set to {sensitivity:.2}"));
+            }
+
+            ui.separator();
+            ui.checkbox("Debug Log Console", &mut state.show_log_console);
+
+            if refresh_hz > 0.0 {
+                ui.text(format!("Display refresh: {refresh_hz:.1} Hz"));
+            }
+        });
 }
 
 // ---------------------------------------------------------------------------

@@ -34,19 +34,34 @@ pub struct UiActions {
     pub quit: bool,
     /// Switch VSync mode (`0: FIFO, 1: Mailbox, 2: Immediate`).
     pub vsync_mode: Option<i32>,
+    /// Change the target FPS cap (0 = unlimited).
+    pub target_fps: Option<i32>,
+    /// Change FFT analysis sensitivity.
+    pub sensitivity: Option<f32>,
 }
 
-/// UI drawing callback: receives the ImGui frame UI, delta seconds and the
-/// display refresh rate (best-effort), and returns requested actions.
-pub type DrawUiFn = Box<dyn FnMut(&Ui, f32, f32) -> UiActions>;
+/// UI drawing callback: receives the ImGui frame UI, delta seconds, the
+/// display refresh rate (best-effort), the persisted config snapshot, and
+/// returns requested actions.
+pub type DrawUiFn = Box<dyn FnMut(&Ui, f32, f32, &Config) -> UiActions>;
 
 /// Factory creating the visualization stage once GPU resources exist.
 ///
-/// Receives cloned device/queue handles, the swapchain format and the initial
-/// surface size in physical pixels.
+/// Receives cloned device/queue handles, the swapchain format, the initial
+/// surface size in physical pixels, and the loaded config (for initial
+/// tuning values).
 pub type StageFactory<S> = Box<
-    dyn FnOnce(wgpu::Device, wgpu::Queue, wgpu::TextureFormat, (u32, u32)) -> anyhow::Result<S>,
+    dyn FnOnce(
+        wgpu::Device,
+        wgpu::Queue,
+        wgpu::TextureFormat,
+        (u32, u32),
+        &Config,
+    ) -> anyhow::Result<S>,
 >;
+
+/// Callback invoked for files dropped onto the window.
+pub type OnFileDropFn = Box<dyn FnMut(&str)>;
 
 pub struct Application<S: Stage> {
     // --- dropped first (reference the window via raw handles) ---
@@ -67,6 +82,7 @@ pub struct Application<S: Stage> {
 
     // application-provided hooks
     draw_ui: DrawUiFn,
+    on_file_drop: Option<OnFileDropFn>,
 
     // --- dropped last ---
     window: Option<sdl3::video::Window>,
@@ -118,6 +134,7 @@ impl<S: Stage> Application<S> {
             renderer.queue_clone(),
             format,
             size,
+            &config,
         )?;
 
         // Dear ImGui (platform + wgpu renderer backends).
@@ -153,10 +170,16 @@ impl<S: Stage> Application<S> {
             last_frame: Instant::now(),
             pixel_size: size,
             draw_ui,
+            on_file_drop: None,
             window: Some(window),
             _video: video,
             _sdl: sdl,
         })
+    }
+
+    /// Register a callback for files dropped onto the window.
+    pub fn set_on_file_drop(&mut self, f: OnFileDropFn) {
+        self.on_file_drop = Some(f);
     }
 
     /// Main loop: poll events → skip when occluded → resize → update →
@@ -182,6 +205,11 @@ impl<S: Stage> Application<S> {
                 } = event
                 {
                     return Ok(());
+                }
+                if let Event::DropFile { filename, .. } = event
+                    && let Some(cb) = self.on_file_drop.as_mut()
+                {
+                    cb(&filename);
                 }
             }
 
@@ -267,25 +295,34 @@ impl<S: Stage> Application<S> {
             (platform.as_mut(), imgui.as_mut(), wgpu_renderer.as_ref())
         {
             let frame_ui = ui::begin_frame(platform, imgui, delta.as_secs_f32())?;
-            let actions = draw_ui(frame_ui, delta.as_secs_f32(), refresh_hz);
+            let actions = draw_ui(frame_ui, delta.as_secs_f32(), refresh_hz, config);
 
             if actions.quit {
                 return Ok(());
             }
 
-            // Live VSync switch + persist settings off the render thread.
+            // Live setting switches + persist off the render thread.
+            let config_dirty = actions.vsync_mode.is_some()
+                || actions.target_fps.is_some()
+                || actions.sensitivity.is_some();
             if let Some(mode) = actions.vsync_mode {
                 config.vsync_mode = mode;
                 renderer.set_present_mode(PresentMode::from_config(mode));
-                if let Some(queue) = task_queue.as_ref() {
-                    let snapshot = *config;
-                    let path = config_path.clone();
-                    let _ = queue.spawn(move || {
-                        if let Err(e) = snapshot.save(&path) {
-                            logger::error(format!("Failed to save config: {e}"));
-                        }
-                    });
-                }
+            }
+            if let Some(fps) = actions.target_fps {
+                config.target_fps = fps;
+            }
+            if let Some(s) = actions.sensitivity {
+                config.sensitivity = s;
+            }
+            if config_dirty && let Some(queue) = task_queue.as_ref() {
+                let snapshot = *config;
+                let path = config_path.clone();
+                let _ = queue.spawn(move || {
+                    if let Err(e) = snapshot.save(&path) {
+                        logger::error(format!("Failed to save config: {e}"));
+                    }
+                });
             }
 
             pending = Some(ui::finish_frame(imgui, wr)?);

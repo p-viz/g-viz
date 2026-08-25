@@ -55,25 +55,29 @@ origin).
 
 | Origin | g-viz | Notes |
 |---|---|---|
-| rWSIUI app.rs | gviz-shell app.rs | Generic over Stage; tray/chime/gamepad demo removed |
+| rWSIUI app.rs | gviz-shell app.rs | Generic over Stage; tray/chime/gamepad demo removed; drop-file hook added |
 | rWSIUI renderer.rs | gviz-shell renderer.rs | render_frame split into scene + overlay closures |
 | rWSIUI ui.rs/window.rs/logger.rs/vsync.rs | verbatim | crate renames only |
-| rWSIUI config.rs | gviz-shell config.rs | Tray fields removed |
+| rWSIUI config.rs | gviz-shell config.rs | Tray fields removed; sensitivity field added |
 | rWSIUI task_queue.rs | gviz-shell task_queue.rs | 4 MB worker stack added |
-| rwsui windows.rs | gviz bin main.rs | Demo windows → status window + log console port |
-| t-viz fft/{bands,features}.rs | gviz-viz fft/ | verbatim |
-| t-viz renderer/{bindings,pipeline,render_graph,uniform}.rs | gviz-viz renderer/ | verbatim (gpu.rs/texture.rs deferred to audio phase) |
+| rwsui windows.rs | gviz bin main.rs | Demo windows → transport/preset/settings windows + log console port |
+| t-viz fft/*.rs | gviz-viz fft/ | verbatim (all four modules) |
+| t-viz renderer/{bindings,pipeline,render_graph,uniform}.rs | gviz-viz renderer/ | verbatim (gpu.rs/texture.rs deferred; f32_to_f16_bits extracted to renderer/f16.rs) |
 | t-vis vis/{effect_trait,bind_group}.rs | gviz-viz vis/ | verbatim |
+| t-vis vis/{equaliser_bars,spectrogram,glitch}.rs | gviz-viz vis/ | layout_entries import redirected |
 | t-viz dynamic_effect.rs | gviz-viz vis/layout_entries.rs | create_base_layout_entries extracted; rest lands with shader ecosystem |
+| t-viz audio/{mod,loader,player,seek,scan}.rs | gviz-viz audio/ | retro backends (tracker/SID) stripped until the retro phase |
+| t-viz engine/frame.rs process_audio_frame + audio_analysis.rs | gviz-viz analysis.rs | extracted standalone AudioAnalyzer |
 
 ## Environment quirks (this machine)
 
 - Windows: sdl3 build script places `SDL3.dll` next to the binary under
   `target/debug`; no PATH edits needed for `cargo run`.
 
-## Known spike placeholders (replace in later phases)
+## Known phase-1 placeholders
 
-- `VizStage::demo_features` — synthetic spectrum; Phase 1 swaps in the real
-  symphonia/cpal/FFT pipeline behind an `AudioFeatures` producer.
-- VSync combo in the bin does not persist config yet (shell supports it);
-  settings panels land with Phase 1.
+- External preset loading (WGSL/GLSL/ShaderToy/MilkDrop), hot-reload dev
+  mode, transitions, playlist management and beat cuts land with the shader
+  ecosystem phase.
+- Retro formats (MOD/XM/S3M/IT/SID) land with the retro phase.
+- Seek slider commits on release; drag-scrubbing refinement deferred.

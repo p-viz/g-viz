@@ -10,12 +10,14 @@ use std::io::Write;
 use std::path::Path;
 
 /// Persistent application settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     /// 0: Standard VSync (FIFO), 1: Fast VSync (Mailbox), 2: VSync Off (Immediate)
     pub vsync_mode: i32,
     /// 0: Unlimited, >0: target frame rate cap
     pub target_fps: i32,
+    /// FFT analysis sensitivity multiplier (t-viz parity; 1.0 = default).
+    pub sensitivity: f32,
 }
 
 impl Default for Config {
@@ -23,6 +25,7 @@ impl Default for Config {
         Self {
             vsync_mode: 1,
             target_fps: 0,
+            sensitivity: 1.0,
         }
     }
 }
@@ -49,6 +52,9 @@ impl Config {
         });
         config.apply_field(&value, &["targetFPS", "target_fps"], |c, v| {
             c.target_fps = v;
+        });
+        config.apply_field(&value, &["sensitivity"], |c: &mut Self, v: f64| {
+            c.sensitivity = v as f32;
         });
 
         Ok(config)
@@ -114,6 +120,7 @@ mod tests {
         let c = Config {
             vsync_mode: 2,
             target_fps: 144,
+            ..Config::default()
         };
 
         c.save(&path).expect("save should succeed");
@@ -201,6 +208,7 @@ mod tests {
         let c = Config {
             vsync_mode: 2,
             target_fps: 30,
+            ..Config::default()
         };
         c.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();

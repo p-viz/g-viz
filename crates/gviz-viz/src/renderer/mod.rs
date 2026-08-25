@@ -5,6 +5,7 @@
 //! surface view. They rejoin in the audio phase.
 
 pub mod bindings;
+pub mod f16;
 pub mod pipeline;
 pub mod render_graph;
 pub mod uniform;

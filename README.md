@@ -16,17 +16,24 @@ sitting on [`l-viz`](../l-viz) (shader transpilation core) alongside
       └───────────────────────┘                      └───────────────────────┘
 ```
 
-## Status: Phase 0 spike ✅
+## Status: Phase 1a — real audio pipeline ✅
 
-Fullscreen visualizer rendering under a Dear ImGui overlay, proven end-to-end:
+Fullscreen visualizer under a Dear ImGui overlay with live audio:
 
-- SDL3 window + wgpu 30 surface/swapchain lifecycle with resize handling
-- Scene-then-overlay frame composition (`gviz-shell::renderer`)
-- Contract-bound render graph executing directly against the swapchain view
-- Built-in **Equaliser Bars** preset driven by a synthetic spectrum
-  (real audio/FFT pipeline lands in Phase 1)
-- Ring-buffer log console, JSON config persistence, background task queue
-  (4 MB-stack worker, pre-sized for MilkDrop shader compilation)
+- **Audio** — symphonia file playback (MP3/FLAC/WAV/OGG/M4A/AAC), WASAPI
+  loopback capture, mic input, seek; decode thread → ring buffer → cpal out
+- **Analysis** — 4096-pt stereo FFT, perceptual bands, beat detection,
+  EQ/linear/MilkDrop bin shaping (extracted from t-viz as `AudioAnalyzer`)
+- **Presets** — Equaliser Bars / Spectrogram / decrunching built-ins with
+  prev/next cycling
+- **UI** — transport window (play/pause/seek/volume-less transport, path
+  loader, loopback/mic), preset browser, settings (vsync, FPS cap,
+  sensitivity — persisted to `gviz.json`), log console
+- Drag-and-drop media onto the window; `--media <path>` CLI arg
+
+Phase 0 spike (shell + scene/overlay composition) is complete and documented
+below. Next: external shader presets (WGSL/GLSL/ShaderToy via naga +
+l-viz contract), hot-reload dev mode, transitions.
 
 ## Layout
 
@@ -41,16 +48,18 @@ crates/
 │       ├── window.rs    # HiDPI SDL3 window creation
 │       ├── config.rs    # serde JSON config (snake_case out, camelCase in)
 │       ├── logger.rs    # Ring buffer + log facade implementation
-│       ├── task_queue.rs# Single worker, oneshot futures, panic isolation
+│       ├── task_queue.rs# Single worker (4 MB stack), oneshot futures
 │       ├── oneshot.rs   # std-only oneshot channel
 │       ├── vsync.rs     # Present-mode mapping + pacing math (pure fns)
 │       └── executor.rs  # Tiny block_on for adapter requests/tests
 ├── gviz-viz/            # Visualization core (lifted from t-viz)
 │   └── src/
-│       ├── fft/         # Band energies + AudioFeatures (+ BeatDetector)
+│       ├── analysis.rs  # Per-frame AudioFeatures pipeline (from engine/frame.rs)
+│       ├── audio/       # AudioEngine: symphonia decode, cpal out, loopback/mic, seek
+│       ├── fft/         # FFT processor, EQ bins, band energies, features
 │       ├── renderer/    # Contract bindings, pipelines, RenderGraph, uniforms
-│       ├── vis/         # VisualEffect trait, built-ins, layout entries
-│       └── stage.rs     # VizStage: implements gviz-shell Stage
+│       ├── vis/         # VisualEffect trait + built-in effects
+│       └── stage.rs     # VizStage: implements gviz-shell Stage; shared UI links
 └── gviz/                # Binary entry point + overlay UI windows
 ```
 
