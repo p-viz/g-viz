@@ -140,12 +140,18 @@ fn main() -> Result<()> {
 
     let stage_links = shared.links();
     let stage_factory = Box::new(move |device, queue, format, size, config: &Config| {
+        let preset_dir = PRESET_DIR_OVERRIDE
+            .get()
+            .cloned()
+            .unwrap_or_else(|| config.preset_dir.clone());
         Ok(VizStage::new(
             device,
             queue,
             format,
             size,
             config.sensitivity,
+            std::path::Path::new(&preset_dir),
+            config.dev_mode,
             stage_links,
         ))
     });
@@ -156,13 +162,21 @@ fn main() -> Result<()> {
         load_and_play(&drop_shared, path);
     });
 
-    // Optional initial media: gviz [--media <path>]
+    // Optional overrides: gviz [--media <path>] [--presets <dir>]
     let mut args = std::env::args().skip(1);
     let mut pending_media: Option<String> = None;
+    let mut pending_presets: Option<String> = None;
     while let Some(arg) = args.next() {
-        if arg == "--media" {
-            pending_media = args.next();
+        match arg.as_str() {
+            "--media" => pending_media = args.next(),
+            "--presets" => pending_presets = args.next(),
+            _ => {}
         }
+    }
+    if let Some(dir) = pending_presets {
+        PRESET_DIR_OVERRIDE
+            .set(dir)
+            .expect("preset dir override set once");
     }
     if let Some(path) = pending_media {
         logger::info("Loading media from command line");
@@ -310,10 +324,10 @@ fn draw_settings_window(
     actions: &mut UiActions,
 ) {
     ui.window("Presets && Settings")
-        .size([340.0, 0.0], Condition::FirstUseEver)
+        .size([380.0, 420.0], Condition::FirstUseEver)
         .build(|| {
             ui.text(format!(
-                "Preset {} of {}: {}",
+                "Active ({} of {}): {}",
                 status.preset_index + 1,
                 status.preset_count.max(1),
                 if status.preset_name.is_empty() {
@@ -333,6 +347,28 @@ fn draw_settings_window(
                 && let Ok(mut commands) = shared.commands.lock()
             {
                 commands.preset_dir += 1;
+            }
+
+            ui.separator();
+
+            // Preset browser — click to activate.
+            ui.list_box_config("##presets")
+                .size([0.0, 280.0])
+                .build(ui, || {
+                    for (i, name) in status.preset_names.iter().enumerate() {
+                        let clicked = ui
+                            .selectable_config(name.as_str())
+                            .selected(i == status.preset_index)
+                            .build();
+                        if clicked && let Ok(mut commands) = shared.commands.lock() {
+                            commands.preset_set = Some(i);
+                        }
+                    }
+                });
+
+            if let Some(err) = &status.last_error {
+                ui.text_colored([1.0, 0.35, 0.35, 1.0], "Last error:");
+                ui.text_wrapped(err);
             }
 
             ui.separator();
@@ -489,3 +525,7 @@ fn draw_log_console(ui: &Ui, show: &mut bool) {
 }
 
 static CONSOLE_FILTERS: std::sync::OnceLock<Mutex<ConsoleFilters>> = std::sync::OnceLock::new();
+
+/// Startup-only preset directory override (`--presets`), consulted by the
+/// stage factory before persisted config defaults.
+static PRESET_DIR_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();

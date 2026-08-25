@@ -316,7 +316,7 @@ impl<S: Stage> Application<S> {
                 config.sensitivity = s;
             }
             if config_dirty && let Some(queue) = task_queue.as_ref() {
-                let snapshot = *config;
+                let snapshot = config.clone();
                 let path = config_path.clone();
                 let _ = queue.spawn(move || {
                     if let Err(e) = snapshot.save(&path) {

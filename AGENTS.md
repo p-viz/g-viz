@@ -63,11 +63,30 @@ origin).
 | rwsui windows.rs | gviz bin main.rs | Demo windows → transport/preset/settings windows + log console port |
 | t-viz fft/*.rs | gviz-viz fft/ | verbatim (all four modules) |
 | t-viz renderer/{bindings,pipeline,render_graph,uniform}.rs | gviz-viz renderer/ | verbatim (gpu.rs/texture.rs deferred; f32_to_f16_bits extracted to renderer/f16.rs) |
-| t-vis vis/{effect_trait,bind_group}.rs | gviz-viz vis/ | verbatim |
-| t-vis vis/{equaliser_bars,spectrogram,glitch}.rs | gviz-viz vis/ | layout_entries import redirected |
-| t-viz dynamic_effect.rs | gviz-viz vis/layout_entries.rs | create_base_layout_entries extracted; rest lands with shader ecosystem |
+| t-viz vis/{effect_trait,bind_group}.rs | gviz-viz vis/ | verbatim |
+| t-viz vis/{equaliser_bars,spectrogram,glitch}.rs | gviz-viz vis/ | verbatim |
+| t-viz vis/dynamic_effect.rs + {wgsl_effect,shadertoy_effect,isf_effect,isf_uniform,milkdrop_effect,milkdrop_pipelines,geom_pipelines,texture_registry,shadertoy_textures}.rs | gviz-viz vis/ | verbatim; two cosmetic clippy fixes applied upstream-worthy (unused mut, needless borrow) |
+| t-viz shaders/*.rs | gviz-viz shaders/ | verbatim; transpilation delegates to l-viz (contract MilkDrop, WGSL-IN Shadertoy/ISF) |
+| t-viz assets/{shadertoy,textures} | gviz-viz assets/ | embedded via include_bytes (3.25 MiB total) |
+| t-viz engine/state.rs TransientState | gviz-viz engine/state.rs | extracted; full EngineState replaced by Stage seam + UI links |
+| t-viz config/defaults.rs | gviz-viz config/defaults.rs | extracted; CLI/settings replaced by shell Config + UI |
 | t-viz audio/{mod,loader,player,seek,scan}.rs | gviz-viz audio/ | retro backends (tracker/SID) stripped until the retro phase |
 | t-viz engine/frame.rs process_audio_frame + audio_analysis.rs | gviz-viz analysis.rs | extracted standalone AudioAnalyzer |
+
+## Stage/registry integration notes
+
+- `VizStage` owns `Arc<Mutex<Option<EffectRegistry>>>` (Option-shaped for
+  hot-reload handler compatibility with t-viz's sharing pattern).
+- Never return effect references out of a registry lock — do update/render
+  work inside explicit lock scopes; owned reads go through
+  `registry_owned(...)`.
+- Preset activation compiles eagerly and **reverts to the previous preset on
+  failure**; steady-state failures fall back to an always-initialized
+  Equaliser Bars instance so the screen never blanks.
+- `PlaybackStatus.preset_names` refreshes lazily (count change or ~5 s) —
+  the corpus is 10k+ entries; cloning per frame is a real cost.
+- decrunching is registered as infrastructure only, never as a preset
+  (t-viz parity).
 
 ## Environment quirks (this machine)
 
@@ -76,8 +95,8 @@ origin).
 
 ## Known phase-1 placeholders
 
-- External preset loading (WGSL/GLSL/ShaderToy/MilkDrop), hot-reload dev
-  mode, transitions, playlist management and beat cuts land with the shader
-  ecosystem phase.
+- Playlist management (multi-file queues, auto-advance, shuffle/repeat),
+  transitions/beat-cuts and the ISF/MilkDrop UI parameter panels land next.
 - Retro formats (MOD/XM/S3M/IT/SID) land with the retro phase.
+- `dev_mode` is read at startup only; live watcher toggle deferred.
 - Seek slider commits on release; drag-scrubbing refinement deferred.

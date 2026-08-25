@@ -29,8 +29,19 @@ wgpu = "30.0.1"
 bytemuck = { version = "1.19", features = ["derive"] }
 rand = "0.8"
 
-# FFT (band energies now; full pipeline in the audio phase)
+# FFT
 rustfft = "6"
+
+# Shader ecosystem
+naga = { version = "30", features = ["glsl-in", "wgsl-out"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+notify = "8"
+regex = "1"
+zip = "2"
+evalexpr = "8.0"
+
+# l-viz: contract-targeted transpilation (MilkDrop HLSL, Shadertoy GLSL, ISF)
+l-viz = { git = "https://github.com/p-viz/l-viz", branch = "main" }
 
 # Dear ImGui bindings ecosystem
 dear-imgui-rs = { version = "0.17", features = ["multi-viewport"] }
@@ -40,6 +51,9 @@ dear-imgui-wgpu = "0.17"
 # Internal crates
 gviz-shell = { path = "crates/gviz-shell" }
 gviz-viz = { path = "crates/gviz-viz" }
+
+[patch."https://github.com/p-viz/l-viz"]
+l-viz = { path = "../l-viz/crates/l-viz" }
 
 [profile.dev]
 opt-level = 1

@@ -16,6 +16,22 @@ sitting on [`l-viz`](../l-viz) (shader transpilation core) alongside
       └───────────────────────┘                      └───────────────────────┘
 ```
 
+## Status: Phase 1b — full shader preset ecosystem ✅
+
+Everything in 1a, plus the complete t-viz preset ecosystem (verified against
+the 10,433-preset community corpus, 0 skipped):
+
+- **Preset formats** — WGSL, Shadertoy GLSL (+ JSON multi-pass), ISF,
+  MilkDrop `.milk` and shader-pack ZIPs; all transpilation via **l-viz**
+  (contract path for MilkDrop, WGSL-IN emitters for Shadertoy/ISF), naga-
+  validated
+- **EffectRegistry** — on-demand compilation with a bounded MRU cache,
+  background neighbor prefetch (4 MB-stack threads), per-preset diagnostics
+- **Hot reload** — dev-mode file watcher recompiles presets on save; errors
+  surface in the log console and the Presets window
+- **UI** — clickable preset browser (prev/next + list), last-error display;
+  `--presets <dir>` CLI override; persisted `preset_dir` / `dev_mode`
+
 ## Status: Phase 1a — real audio pipeline ✅
 
 Fullscreen visualizer under a Dear ImGui overlay with live audio:
@@ -31,9 +47,10 @@ Fullscreen visualizer under a Dear ImGui overlay with live audio:
   sensitivity — persisted to `gviz.json`), log console
 - Drag-and-drop media onto the window; `--media <path>` CLI arg
 
-Phase 0 spike (shell + scene/overlay composition) is complete and documented
-below. Next: external shader presets (WGSL/GLSL/ShaderToy via naga +
-l-viz contract), hot-reload dev mode, transitions.
+Phase 0 spike (shell + scene/overlay composition) and Phase 1a (audio
+pipeline) are complete and documented above. Next: playlist management,
+transitions/beat-cuts, retro audio formats, GUI-native extras
+(mouse-reactive uniforms, drag-drop presets).
 
 ## Layout
 
@@ -56,9 +73,14 @@ crates/
 │   └── src/
 │       ├── analysis.rs  # Per-frame AudioFeatures pipeline (from engine/frame.rs)
 │       ├── audio/       # AudioEngine: symphonia decode, cpal out, loopback/mic, seek
+│       ├── config/      # MilkDrop parameter defaults (extracted)
+│       ├── engine/      # TransientState (extracted; hot-reload + registry shared)
 │       ├── fft/         # FFT processor, EQ bins, band energies, features
 │       ├── renderer/    # Contract bindings, pipelines, RenderGraph, uniforms
-│       ├── vis/         # VisualEffect trait + built-in effects
+│       ├── shaders/     # Loader/discovery, hot-reload watcher, error log,
+│       │                #   zip packs (transpilation delegated to l-viz)
+│       ├── vis/         # VisualEffect trait, built-ins, DynamicEffect,
+│       │                #   EffectRegistry, MilkDrop/Shadertoy/ISF effects
 │       └── stage.rs     # VizStage: implements gviz-shell Stage; shared UI links
 └── gviz/                # Binary entry point + overlay UI windows
 ```

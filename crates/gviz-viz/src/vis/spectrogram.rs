@@ -83,7 +83,7 @@ impl VisualEffect for SpectrogramEffect {
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Spectrogram Bind Group Layout"),
-            entries: &crate::vis::layout_entries::create_base_layout_entries(
+            entries: &crate::vis::dynamic_effect::create_base_layout_entries(
                 /* include_milkdrop_ichannels= */ true, /* has_isf= */ false,
                 /* has_milkdrop= */ false,
             ),

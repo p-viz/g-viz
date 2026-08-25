@@ -1,18 +1,25 @@
-//! Visual effects layer (lifted from t-viz): effect trait, bind group
-//! helpers, layout entries and built-in effects.
-//!
-//! `layout_entries` is extracted verbatim from t-viz's
-//! `vis/dynamic_effect.rs::create_base_layout_entries`; the dynamic-effect
-//! machinery itself lands with the shader-ecosystem phase.
-
 pub mod bind_group;
+pub mod dynamic_effect;
+pub mod effect_registry;
 pub mod effect_trait;
 pub mod equaliser_bars;
+pub mod geom_pipelines;
 pub mod glitch;
-pub mod layout_entries;
+pub mod isf_effect;
+pub mod isf_uniform;
+pub mod milkdrop_effect;
+pub mod milkdrop_pipelines;
+pub mod shadertoy_effect;
+pub mod shadertoy_textures;
 pub mod spectrogram;
+pub mod texture_registry;
+pub mod wgsl_effect;
 
+pub use dynamic_effect::DynamicEffect;
+pub use effect_registry::EffectRegistry;
+pub use effect_registry::PresetMetadata;
+pub use effect_registry::PresetSource;
+pub use effect_trait::RenderConfig;
 pub use effect_trait::VisualEffect;
-pub use equaliser_bars::EqualiserBarsEffect;
-pub use glitch::GlitchCutEffect;
-pub use spectrogram::SpectrogramEffect;
+pub use geom_pipelines::GeometryPipelines;
+pub use milkdrop_pipelines::MilkDropPipelines;

@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::Path;
 
 /// Persistent application settings.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     /// 0: Standard VSync (FIFO), 1: Fast VSync (Mailbox), 2: VSync Off (Immediate)
     pub vsync_mode: i32,
@@ -18,6 +18,10 @@ pub struct Config {
     pub target_fps: i32,
     /// FFT analysis sensitivity multiplier (t-viz parity; 1.0 = default).
     pub sensitivity: f32,
+    /// Directory scanned for external shader presets at startup.
+    pub preset_dir: String,
+    /// Hot-reload preset watching (startup-only; requires restart).
+    pub dev_mode: bool,
 }
 
 impl Default for Config {
@@ -26,6 +30,8 @@ impl Default for Config {
             vsync_mode: 1,
             target_fps: 0,
             sensitivity: 1.0,
+            preset_dir: "presets".to_string(),
+            dev_mode: false,
         }
     }
 }
@@ -55,6 +61,12 @@ impl Config {
         });
         config.apply_field(&value, &["sensitivity"], |c: &mut Self, v: f64| {
             c.sensitivity = v as f32;
+        });
+        config.apply_field(&value, &["presetDir", "preset_dir"], |c, v| {
+            c.preset_dir = v;
+        });
+        config.apply_field(&value, &["devMode", "dev_mode"], |c, v| {
+            c.dev_mode = v;
         });
 
         Ok(config)

@@ -24,6 +24,17 @@ ringbuf = "0.4"
 rubato = "2"
 audioadapter-buffers = "3"
 
+# Shader ecosystem
+naga = { workspace = true }
+image = { workspace = true }
+notify = { workspace = true }
+regex = { workspace = true }
+zip = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+evalexpr = { workspace = true }
+l-viz = { workspace = true }
+
 # Logging (events route through the `log` feature into the shell's ring)
 tracing = { version = "0.1", features = ["log"] }
 

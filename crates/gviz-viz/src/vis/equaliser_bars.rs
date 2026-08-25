@@ -4,7 +4,6 @@ use crate::renderer::pipeline::{create_fullscreen_pipeline, create_linear_sample
 use crate::renderer::{
     FullscreenQuadDraw, PassLoadOp, RenderConfig, RenderGraph, RenderGraphNode, ShaderUniforms,
 };
-use crate::vis::layout_entries::create_base_layout_entries;
 use bytemuck::Zeroable;
 use bytemuck::cast_slice;
 use wgpu::util::DeviceExt;
@@ -49,7 +48,7 @@ impl VisualEffect for EqualiserBarsEffect {
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Equaliser Bind Group Layout"),
-            entries: &create_base_layout_entries(
+            entries: &crate::vis::dynamic_effect::create_base_layout_entries(
                 /* include_milkdrop_ichannels= */ true, /* has_isf= */ false,
                 /* has_milkdrop= */ false,
             ),
