@@ -19,5 +19,8 @@ gviz-viz = { workspace = true }
 # Dear ImGui (Ui type for the overlay closure)
 dear-imgui-rs = { workspace = true }
 
+# Native file/folder dialogs
+rfd = { workspace = true }
+
 # Error handling at the main boundary
 anyhow = { workspace = true }

@@ -131,6 +131,11 @@ fn main() -> Result<()> {
                 .map(|s| s.as_str())
                 .unwrap_or(&config.transition_speed),
         );
+        // Seed the live-tuning channel with the persisted defaults.
+        if let Ok(mut settings) = stage_links.settings.lock() {
+            settings.sensitivity = config.sensitivity;
+            settings.preset_interval_secs = interval;
+        }
         Ok(VizStage::new(
             device,
             queue,
@@ -360,27 +365,86 @@ fn draw_transport_window(
 
             ui.separator();
 
+            const MEDIA_FILTER: &str = "Media (audio / playlist)";
+            if ui.button("Load…") {
+                let picked = rfd::FileDialog::new()
+                    .add_filter(
+                        MEDIA_FILTER,
+                        &[
+                            "mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac", "mod", "xm", "s3m",
+                            "it", "sid", "m3u",
+                        ],
+                    )
+                    .set_title("Load media or playlist")
+                    .pick_file();
+                match picked {
+                    Some(path) => {
+                        state.media_path = path.to_string_lossy().to_string();
+                        if path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
+                        {
+                            let files = scan::parse_m3u(&path);
+                            if files.is_empty() {
+                                logger::warning(format!(
+                                    "Playlist {} contained no playable entries",
+                                    path.display()
+                                ));
+                            } else {
+                                logger::info(format!(
+                                    "Queueing {} entries from playlist",
+                                    files.len()
+                                ));
+                                load_playlist(shared, files, 0);
+                            }
+                        } else {
+                            load_and_play(shared, &state.media_path);
+                        }
+                    }
+                    None => gviz_shell::logger::debug("Load cancelled"),
+                }
+            }
+            ui.same_line();
+            if ui.button("Load Folder…") {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Load folder of media")
+                    .pick_folder();
+                match picked {
+                    Some(dir) => {
+                        state.media_path = dir.to_string_lossy().to_string();
+                        let files = scan::scan_audio_files(&dir, true);
+                        if files.is_empty() {
+                            logger::warning(format!(
+                                "No supported audio files in {}",
+                                dir.display()
+                            ));
+                        } else {
+                            logger::info(format!("Queueing {} file(s) from folder", files.len()));
+                            load_playlist(shared, files, 0);
+                        }
+                    }
+                    None => gviz_shell::logger::debug("Load Folder cancelled"),
+                }
+            }
+
+            // Manual path entry stays as a fallback for network shares etc.
             ui.set_next_item_width(-70.0);
             let mut path = state.media_path.clone();
             if ui.input_text("##media_path", &mut path).build() {
                 state.media_path = path;
             }
             ui.same_line();
-            if ui.button("Load") && !state.media_path.is_empty() {
-                load_and_play(shared, &state.media_path);
-            }
-            if ui.button("Load Folder") && !state.media_path.is_empty() {
-                let dir = std::path::PathBuf::from(&state.media_path);
-                if dir.is_dir() {
-                    let files = scan::scan_audio_files(&dir, true);
+            if ui.button("Load Path") && !state.media_path.is_empty() {
+                let p = std::path::PathBuf::from(&state.media_path);
+                if p.is_dir() {
+                    let files = scan::scan_audio_files(&p, true);
                     if files.is_empty() {
-                        logger::warning(format!("No supported audio files in {}", dir.display()));
+                        logger::warning(format!("No supported audio files in {}", p.display()));
                     } else {
-                        logger::info(format!("Queueing {} file(s) from folder", files.len()));
                         load_playlist(shared, files, 0);
                     }
                 } else {
-                    logger::warning("Load Folder needs a directory path in the field above");
+                    load_and_play(shared, &state.media_path);
                 }
             }
 
@@ -550,6 +614,10 @@ fn draw_settings_window(
             }
             if ui.is_item_deactivated_after_edit() {
                 actions.preset_interval = Some(interval as u64);
+                // Live: the stage re-reads settings each frame.
+                if let Ok(mut settings) = shared.settings.lock() {
+                    settings.preset_interval_secs = interval as u64;
+                }
                 logger::info(format!("Preset auto-advance interval: {interval}s"));
             }
             ui.separator();

@@ -33,7 +33,8 @@ Core playback/preset orchestration now at t-viz parity:
 
 - **Playlist** — folder scan / m3u-style queues, queue browser (click to
   play), prev/next with double-tap-restart, shuffle + repeat off/all/one,
-  track-end auto-advance with pause-at-end
+  track-end auto-advance with pause-at-end; native **file/folder explorer**
+  dialogs for loading (media extensions + `.m3u`)
 - **Transitions** — crossfaded preset switching through the 8-mode
   transition shader (fade/wipe/iris/dissolve/swirl/zoom/pixelate), speed
   from config (`slow|standard|fast|random|<ms>`)

@@ -54,6 +54,9 @@ dear-imgui-rs = { version = "0.17", features = ["multi-viewport"] }
 dear-imgui-sdl3 = { version = "0.17", default-features = false, features = ["multi-viewport"] }
 dear-imgui-wgpu = "0.17"
 
+# Native file/folder dialogs
+rfd = "0.15"
+
 # Internal crates
 gviz-shell = { path = "crates/gviz-shell" }
 gviz-viz = { path = "crates/gviz-viz" }

@@ -225,11 +225,17 @@ impl TransitionState {
 pub struct StageSettings {
     /// FFT analysis sensitivity multiplier.
     pub sensitivity: f32,
+    /// Preset auto-advance interval in seconds (0 = disabled). Live: the
+    /// stage re-reads this every frame.
+    pub preset_interval_secs: u64,
 }
 
 impl Default for StageSettings {
     fn default() -> Self {
-        Self { sensitivity: 1.0 }
+        Self {
+            sensitivity: 1.0,
+            preset_interval_secs: 15,
+        }
     }
 }
 
@@ -566,6 +572,14 @@ impl VizStage {
     fn sync_settings(&mut self) {
         if let Ok(settings) = self.links.settings.lock() {
             self.analyzer.sensitivity = settings.sensitivity;
+            let interval = Duration::from_secs(settings.preset_interval_secs);
+            if interval != self.preset_state.preset_interval {
+                self.preset_state.preset_interval = interval;
+                gviz_shell::logger::info(format!(
+                    "Preset auto-advance interval set to {}s",
+                    settings.preset_interval_secs
+                ));
+            }
         }
     }
 
