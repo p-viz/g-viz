@@ -118,5 +118,20 @@ origin).
 - `--auto-switch <secs>` (bin arg): cycles presets every N seconds for
   headless verification of the whole preset set. Logs
   `Auto-switch: preset N 'name' -> M` per hop.
+- `--test-commands` (bin arg): runs a scripted sequence (~frames 120–360)
+  exercising the UI-command channel end-to-end: beat-mode set, dev-mode
+  toggle on/off, preset-root swap, preset-file registration. Each step logs
+  a `SMOKE:` line plus the stage's own reaction log.
 - Frame heartbeat at Debug level every ~300 frames (`dt=` / `t=`) — enable
   the Debug filter in the log console when diagnosing timing.
+
+## UI ↔ shell contract notes
+
+- All persisted settings flow UI → `UiActions` (shell persists + applies
+  display-side) **or** UI → `StageCommands`/`StageSettings` (stage applies
+  immediately); sliders that affect both use both paths in one commit.
+- Live-tuned values (sensitivity, interval, transition speed) live in
+  `StageSettings` and are re-read every frame in `sync_settings` — never
+  snapshot them into construction-time config.
+- Native dialogs use `rfd` on the main thread; rendering pauses while a
+  modal is open (cpal audio continues).

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 const WINDOW_TITLE: &str = "g-viz";
 
 /// Actions the UI layer requests back from the shell each frame.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct UiActions {
     /// Exit the main loop.
     pub quit: bool,
@@ -40,6 +40,15 @@ pub struct UiActions {
     pub sensitivity: Option<f32>,
     /// Preset auto-advance interval in seconds (0 = disabled).
     pub preset_interval: Option<u64>,
+    /// Crossfade speed (slow|standard|fast|random|<ms>).
+    pub transition_speed: Option<String>,
+    /// Preset root directory to persist.
+    pub preset_dir: Option<String>,
+    /// Persist dev-mode state.
+    pub dev_mode: Option<bool>,
+    /// Persist beat-cut toggles.
+    pub hard_cuts: Option<bool>,
+    pub glitch_cuts: Option<bool>,
 }
 
 /// UI drawing callback: receives the ImGui frame UI, delta seconds, the
@@ -313,7 +322,12 @@ impl<S: Stage> Application<S> {
             let config_dirty = actions.vsync_mode.is_some()
                 || actions.target_fps.is_some()
                 || actions.sensitivity.is_some()
-                || actions.preset_interval.is_some();
+                || actions.preset_interval.is_some()
+                || actions.transition_speed.is_some()
+                || actions.preset_dir.is_some()
+                || actions.dev_mode.is_some()
+                || actions.hard_cuts.is_some()
+                || actions.glitch_cuts.is_some();
             if let Some(mode) = actions.vsync_mode {
                 config.vsync_mode = mode;
                 renderer.set_present_mode(PresentMode::from_config(mode));
@@ -326,6 +340,21 @@ impl<S: Stage> Application<S> {
             }
             if let Some(secs) = actions.preset_interval {
                 config.preset_interval = secs;
+            }
+            if let Some(ts) = actions.transition_speed {
+                config.transition_speed = ts;
+            }
+            if let Some(dir) = actions.preset_dir {
+                config.preset_dir = dir;
+            }
+            if let Some(v) = actions.dev_mode {
+                config.dev_mode = v;
+            }
+            if let Some(v) = actions.hard_cuts {
+                config.hard_cuts = v;
+            }
+            if let Some(v) = actions.glitch_cuts {
+                config.glitch_cuts = v;
             }
             if config_dirty && let Some(queue) = task_queue.as_ref() {
                 let snapshot = config.clone();

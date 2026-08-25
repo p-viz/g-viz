@@ -135,6 +135,7 @@ fn main() -> Result<()> {
         if let Ok(mut settings) = stage_links.settings.lock() {
             settings.sensitivity = config.sensitivity;
             settings.preset_interval_secs = interval;
+            settings.transition_speed = transition_speed.clone();
         }
         Ok(VizStage::new(
             device,
@@ -199,6 +200,11 @@ fn main() -> Result<()> {
                 if let Some(v) = args.next() {
                     gviz_viz::audio::set_custom_songlengths_path(std::path::PathBuf::from(v));
                 }
+            }
+            "--test-commands" => {
+                gviz_viz::stage::TEST_COMMANDS
+                    .set(true)
+                    .expect("test commands set once");
             }
             _ => {}
         }
@@ -505,8 +511,41 @@ fn draw_settings_window(
     actions: &mut UiActions,
 ) {
     ui.window("Presets && Settings")
-        .size([380.0, 420.0], Condition::FirstUseEver)
+        .size([420.0, 560.0], Condition::FirstUseEver)
         .build(|| {
+            // ---- Preset loading (mirrors the media open-button pattern) --
+            if ui.button("Open Preset…") {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Presets", &["wgsl", "fs", "json", "milk", "zip"])
+                    .set_title("Open preset file")
+                    .pick_file();
+                match picked {
+                    Some(path) => {
+                        if let Ok(mut c) = shared.commands.lock() {
+                            c.presets_add = Some(vec![path]);
+                        }
+                    }
+                    None => gviz_shell::logger::debug("Open Preset cancelled"),
+                }
+            }
+            ui.same_line();
+            if ui.button("Open Folder…") {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Open preset folder")
+                    .pick_folder();
+                match picked {
+                    Some(dir) => {
+                        let dir_str = dir.to_string_lossy().to_string();
+                        if let Ok(mut c) = shared.commands.lock() {
+                            c.preset_root_set = Some(dir);
+                        }
+                        actions.preset_dir = Some(dir_str);
+                    }
+                    None => gviz_shell::logger::debug("Open Folder cancelled"),
+                }
+            }
+
+            ui.text_wrapped(format!("Root: {}", status.preset_root));
             ui.text(format!(
                 "Active ({} of {}): {}",
                 status.preset_index + 1,
@@ -534,7 +573,7 @@ fn draw_settings_window(
 
             // Preset browser — click to activate.
             ui.list_box_config("##presets")
-                .size([0.0, 280.0])
+                .size([0.0, 220.0])
                 .build(ui, || {
                     for (i, name) in status.preset_names.iter().enumerate() {
                         let clicked = ui
@@ -554,6 +593,81 @@ fn draw_settings_window(
 
             ui.separator();
 
+            // ---- Switching behaviour ------------------------------------
+            ui.text(format!("Preset auto-advance: {}", status.preset_repeat));
+            if ui.button("Cycle Advance Mode")
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.cycle_preset_repeat = true;
+            }
+            ui.same_line();
+            if ui.button("Preset Shuffle")
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.toggle_preset_shuffle = true;
+            }
+
+            const TS_ITEMS: [&str; 4] = ["Slow", "Standard", "Fast", "Random"];
+            let ts_selected = TS_ITEMS
+                .iter()
+                .position(|s| *s == status.transition_speed)
+                .unwrap_or(3);
+            let mut ts = ts_selected;
+            if ui.combo("Transition Speed", &mut ts, &TS_ITEMS, |item: &&str| {
+                std::borrow::Cow::from(*item)
+            }) {
+                let value = TS_ITEMS[ts].to_lowercase();
+                if let Ok(mut settings) = shared.settings.lock() {
+                    settings.transition_speed = parse_transition_speed(&value);
+                }
+                actions.transition_speed = Some(value);
+            }
+
+            let mut interval = config.preset_interval.min(120) as i32;
+            {
+                let fmt: dear_imgui_rs::NumericFormat<i32> =
+                    "%ds".try_into().expect("valid numeric format");
+                ui.slider_config("Advance Interval", 0, 120)
+                    .display_format(fmt)
+                    .build(&mut interval);
+            }
+            if ui.is_item_deactivated_after_edit() {
+                actions.preset_interval = Some(interval as u64);
+                // Live: the stage re-reads settings each frame.
+                if let Ok(mut settings) = shared.settings.lock() {
+                    settings.preset_interval_secs = interval as u64;
+                }
+                logger::info(format!("Preset auto-advance interval: {interval}s"));
+            }
+
+            ui.separator();
+
+            // ---- Beat cuts + hot reload ----------------------------------
+            if ui.button(format!("Beat Cuts: {}", status.beat_cuts))
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.beat_mode_set = Some(match status.beat_cuts {
+                    "Hard" => gviz_viz::engine::BeatCutMode::GlitchCut,
+                    "Glitch" => gviz_viz::engine::BeatCutMode::Off,
+                    _ => gviz_viz::engine::BeatCutMode::HardCut,
+                });
+            }
+            ui.same_line();
+            let dev_label = if status.dev_mode_active {
+                "Hot Reload: On"
+            } else {
+                "Hot Reload: Off"
+            };
+            if ui.button(dev_label) {
+                if let Ok(mut c) = shared.commands.lock() {
+                    c.toggle_dev_mode = true;
+                }
+                actions.dev_mode = Some(!status.dev_mode_active);
+            }
+
+            ui.separator();
+
+            // ---- Display / analysis --------------------------------------
             const VSYNC_ITEMS: [&str; 3] = [
                 "Standard VSync (FIFO)",
                 "Fast VSync (Mailbox)",
@@ -591,36 +705,18 @@ fn draw_settings_window(
 
             ui.separator();
 
-            // Preset auto-advance + cycling modes.
-            ui.text(format!("Preset auto-advance: {}", status.preset_repeat));
-            if ui.button("Cycle Advance Mode")
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.cycle_preset_repeat = true;
-            }
-            ui.same_line();
-            if ui.button("Preset Shuffle")
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.toggle_preset_shuffle = true;
-            }
-            let mut interval = config.preset_interval.min(120) as i32;
-            {
-                let fmt: dear_imgui_rs::NumericFormat<i32> =
-                    "%ds".try_into().expect("valid numeric format");
-                ui.slider_config("Advance Interval", 0, 120)
-                    .display_format(fmt)
-                    .build(&mut interval);
-            }
-            if ui.is_item_deactivated_after_edit() {
-                actions.preset_interval = Some(interval as u64);
-                // Live: the stage re-reads settings each frame.
-                if let Ok(mut settings) = shared.settings.lock() {
-                    settings.preset_interval_secs = interval as u64;
+            // ---- SID songlengths database ---------------------------------
+            if ui.button("SID Songlengths DB…") {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Songlengths", &["txt", "dat"])
+                    .set_title("HVSC Songlengths database")
+                    .pick_file();
+                if let Some(path) = picked {
+                    gviz_viz::audio::set_custom_songlengths_path(path);
+                    logger::info("SID songlengths database path set");
                 }
-                logger::info(format!("Preset auto-advance interval: {interval}s"));
             }
-            ui.separator();
+
             ui.checkbox("Debug Log Console", &mut state.show_log_console);
 
             if refresh_hz > 0.0 {

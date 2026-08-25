@@ -33,7 +33,7 @@ pub struct RenderConfig {
     pub enable_profiling: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum TransitionSpeed {
     Slow,
     Standard,

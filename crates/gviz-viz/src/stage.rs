@@ -32,6 +32,11 @@ use std::time::{Duration, Instant};
 /// Stage reads this at construction; keeps the viz crate free of env parsing.
 pub static AUTO_SWITCH_SECS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 
+/// Test hook (`--test-commands`): run a scripted sequence exercising the
+/// full UI-command channel (beat modes, hot reload, preset root swap,
+/// preset-file registration) once per boot.
+pub static TEST_COMMANDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// Audio source currently driving the visualization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Source {
@@ -71,6 +76,14 @@ pub struct PlaybackStatus {
     pub repeat_mode: u8,
     /// Preset auto-advance mode label: "Off" | "Sequential" | "Shuffle".
     pub preset_repeat: &'static str,
+    /// Active beat-cut mode label: "Off" | "Hard" | "Glitch".
+    pub beat_cuts: &'static str,
+    /// Whether hot-reload watching is currently active.
+    pub dev_mode_active: bool,
+    /// Root directory the preset registry was built from.
+    pub preset_root: String,
+    /// Crossfade speed label: "Slow" | "Standard" | "Fast" | "Random" | "Custom".
+    pub transition_speed: &'static str,
 }
 
 /// UI → stage commands, consumed once per frame by [`VizStage::update`].
@@ -90,6 +103,14 @@ pub struct StageCommands {
     pub cycle_repeat: bool,
     pub toggle_preset_shuffle: bool,
     pub cycle_preset_repeat: bool,
+    /// Rebuild the preset registry rooted at this directory.
+    pub preset_root_set: Option<PathBuf>,
+    /// Register additional preset files and activate the first one.
+    pub presets_add: Option<Vec<PathBuf>>,
+    /// Set the beat-cut mode directly (None leaves unchanged).
+    pub beat_mode_set: Option<BeatCutMode>,
+    /// Toggle hot-reload watching on/off.
+    pub toggle_dev_mode: bool,
 }
 
 /// Construction-time tuning, resolved by the host from persisted config
@@ -228,6 +249,8 @@ pub struct StageSettings {
     /// Preset auto-advance interval in seconds (0 = disabled). Live: the
     /// stage re-reads this every frame.
     pub preset_interval_secs: u64,
+    /// Crossfade duration selection for preset switches.
+    pub transition_speed: crate::renderer::TransitionSpeed,
 }
 
 impl Default for StageSettings {
@@ -235,6 +258,7 @@ impl Default for StageSettings {
         Self {
             sensitivity: 1.0,
             preset_interval_secs: 15,
+            transition_speed: crate::renderer::TransitionSpeed::Random,
         }
     }
 }
@@ -286,6 +310,8 @@ pub struct VizStage {
     auto_switch_secs: Option<f32>,
     auto_switch_accum: f32,
     frame_count: u64,
+    /// `--test-commands` script state.
+    test_script_done: bool,
     // ---- Playlist / preset-cycling / beat-cut orchestration (t-viz parity).
     playlist: PlaylistState,
     preset_state: PresetState,
@@ -423,6 +449,7 @@ impl VizStage {
             auto_switch_secs: Self::env_auto_switch_secs(),
             auto_switch_accum: 0.0,
             frame_count: 0,
+            test_script_done: false,
             playlist: PlaylistState::default(),
             preset_state,
             beat_cuts: BeatCutController::new(beat_mode),
@@ -572,6 +599,7 @@ impl VizStage {
     fn sync_settings(&mut self) {
         if let Ok(settings) = self.links.settings.lock() {
             self.analyzer.sensitivity = settings.sensitivity;
+            self.transition_speed = settings.transition_speed.clone();
             let interval = Duration::from_secs(settings.preset_interval_secs);
             if interval != self.preset_state.preset_interval {
                 self.preset_state.preset_interval = interval;
@@ -580,6 +608,145 @@ impl VizStage {
                     settings.preset_interval_secs
                 ));
             }
+        }
+    }
+
+    /// Set the active beat-cut mode, lazily building the decrunching overlay
+    /// effect and arming a fresh cut window when enabling.
+    fn set_beat_mode(&mut self, mode: BeatCutMode) {
+        if mode == BeatCutMode::GlitchCut && self.glitch_effect.is_none() {
+            let mut g = crate::vis::glitch::GlitchCutEffect::new();
+            g.init(&self.device, &self.render_config());
+            self.glitch_effect = Some(Box::new(g));
+        }
+        self.beat_cuts.mode = mode;
+        self.beat_cuts.reset();
+        gviz_shell::logger::info(format!("Beat cuts: {mode:?}"));
+    }
+
+    /// Enable/disable hot-reload watching at runtime.
+    fn set_dev_mode(&mut self, enable: bool) {
+        if enable == self.dev_mode {
+            return;
+        }
+        self.dev_mode = enable;
+        if !enable {
+            // Dropping the watcher stops the background thread on its next
+            // 50 ms channel timeout (notify's Watcher handle owns it).
+            self._watcher = None;
+            self.registry_owned(|reg| reg.set_dev_mode(false));
+            gviz_shell::logger::info("Hot-reload disabled");
+            return;
+        }
+        self.registry_owned(|reg| reg.set_dev_mode(true));
+        let handler = crate::shaders::HotReloadHandler::new(
+            Arc::clone(&self.device),
+            Arc::clone(&self.render_cfg_shared),
+            Arc::clone(&self.registry),
+            Arc::clone(&self.transient),
+            |title, msg| {
+                gviz_shell::logger::error(format!("Hot-reload {title}: {msg}"));
+            },
+            None,
+        );
+        match crate::shaders::watch_shader_directory(&self.preset_dir, handler) {
+            Ok((w, _)) => {
+                gviz_shell::logger::info(format!(
+                    "Hot-reload enabled: watching {}",
+                    self.preset_dir.display()
+                ));
+                self._watcher = Some(w);
+            }
+            Err(e) => {
+                gviz_shell::logger::warning(format!("Hot-reload unavailable: {e}"));
+                self.dev_mode = false;
+                self.registry_owned(|reg| reg.set_dev_mode(false));
+            }
+        }
+    }
+
+    /// Rebuild the registry rooted at a new directory, preserving the active
+    /// preset by name when possible.
+    fn set_preset_root(&mut self, dir: PathBuf) {
+        let active_name = self.registry_owned(|reg| reg.active_name().to_string());
+        self.preset_dir = dir.clone();
+        *self.registry.lock().expect("registry mutex poisoned") =
+            Some(Self::build_registry(&dir, self.dev_mode));
+        self.sync_preset_totals();
+
+        let target =
+            self.registry_owned(|reg| reg.find_by_name(&active_name).unwrap_or(reg.active_index()));
+        self.apply_activation(target);
+        self.prefetch_neighbors();
+        self.last_error_logged = None;
+        gviz_shell::logger::info(format!("Preset root set to {}", dir.display()));
+    }
+
+    /// Register additional preset files (single Open… picks) and activate
+    /// the first successfully registered one.
+    fn add_presets(&mut self, paths: Vec<PathBuf>) {
+        let mut first_added: Option<usize> = None;
+        for path in paths {
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    gviz_shell::logger::warning(format!("Skipping {}: {e}", path.display()));
+                    continue;
+                }
+            };
+            let format = crate::shaders::loader::detect_format(&path, &content);
+            if format == ShaderFormat::Unknown {
+                gviz_shell::logger::warning(format!(
+                    "Skipping {}: unrecognized preset format",
+                    path.display()
+                ));
+                continue;
+            }
+            let is_isf = crate::shaders::isf::extract_isf_block(&content).is_some();
+            let diagnostic = match format {
+                ShaderFormat::GlslShaderToy | ShaderFormat::GlslGeneric => {
+                    crate::shaders::check_compatibility(&content, is_isf).err()
+                }
+                _ => None,
+            };
+            let (format, diagnostic) = if diagnostic.is_some() {
+                (ShaderFormat::Incompatible, diagnostic)
+            } else {
+                (format, diagnostic)
+            };
+            if format == ShaderFormat::Incompatible {
+                let reason = diagnostic
+                    .map(|d| d.human_readable())
+                    .unwrap_or_else(|| "incompatible shader".to_string());
+                gviz_shell::logger::warning(format!("Skipping {}: {reason}", path.display()));
+                continue;
+            }
+            let mut name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            if let Some(json_name) = crate::shaders::loader::try_extract_json_name(&path) {
+                name = json_name;
+            }
+            let already = self.registry_owned(|reg| reg.find_by_name(&name).is_some());
+            if already {
+                gviz_shell::logger::info(format!("Preset '{}' already registered", name));
+                continue;
+            }
+            self.registry_owned(|reg| {
+                reg.register_external(name.clone(), path.clone(), format, diagnostic)
+            });
+            if first_added.is_none() {
+                first_added = Some(self.registry_owned(|reg| reg.find_by_name(&name).unwrap_or(0)));
+            }
+            gviz_shell::logger::info(format!("Registered preset '{name}'"));
+        }
+
+        if let Some(idx) = first_added {
+            self.sync_preset_totals();
+            self.switch_preset_to(idx, true);
+            self.prefetch_neighbors();
         }
     }
 
@@ -743,6 +910,10 @@ impl VizStage {
                 std::mem::take(&mut c.cycle_repeat),
                 std::mem::take(&mut c.toggle_preset_shuffle),
                 std::mem::take(&mut c.cycle_preset_repeat),
+                c.preset_root_set.take(),
+                c.presets_add.take(),
+                c.beat_mode_set.take(),
+                std::mem::take(&mut c.toggle_dev_mode),
             )
         };
         let (
@@ -756,6 +927,10 @@ impl VizStage {
             cyc_rep,
             tog_pshuf,
             cyc_prep,
+            root_set,
+            presets_add,
+            beat_set,
+            tog_dev,
         ) = cmds;
 
         if let Some(files) = playlist_set {
@@ -803,6 +978,19 @@ impl VizStage {
         if cyc_prep {
             self.preset_state.cycle_preset_repeat();
         }
+        if let Some(root) = root_set {
+            self.set_preset_root(root);
+        }
+        if let Some(paths) = presets_add {
+            self.add_presets(paths);
+        }
+        if let Some(mode) = beat_set {
+            self.set_beat_mode(mode);
+        }
+        if tog_dev {
+            let enable = !self.dev_mode;
+            self.set_dev_mode(enable);
+        }
 
         if dir != 0 || set.is_some() {
             let (len, current) = self.registry_owned(|reg| (reg.len(), reg.active_index()));
@@ -815,6 +1003,68 @@ impl VizStage {
                 self.switch_preset_to(target, true);
                 self.prefetch_neighbors();
             }
+        }
+        self.tick_command_test_script();
+    }
+
+    /// Scripted command-channel exercise for `--test-commands` smokes.
+    fn tick_command_test_script(&mut self) {
+        if TEST_COMMANDS.get().is_none() || self.test_script_done {
+            return;
+        }
+        let f = self.frame_count;
+        let enqueue = |apply: &mut dyn FnMut(&mut StageCommands)| {
+            if let Ok(mut c) = self.links.commands.lock() {
+                apply(&mut c);
+            }
+        };
+        // Fire each step once, spaced ~1s apart (60 fps nominal).
+        match f {
+            120 => {
+                gviz_shell::logger::info("SMOKE: beat_mode_set(HardCut)");
+                enqueue(&mut |c| c.beat_mode_set = Some(BeatCutMode::HardCut));
+            }
+            180 => {
+                gviz_shell::logger::info("SMOKE: toggle_dev_mode(on)");
+                enqueue(&mut |c| c.toggle_dev_mode = true);
+            }
+            240 => {
+                // Swap root to a subdirectory of the current one if present.
+                let sub = ["shadertoy", "milkdrop", "isf"]
+                    .iter()
+                    .map(|d| self.preset_dir.join(d))
+                    .find(|p| p.is_dir());
+                if let Some(sub) = sub {
+                    gviz_shell::logger::info(format!("SMOKE: preset_root_set({})", sub.display()));
+                    enqueue(&mut |c| c.preset_root_set = Some(sub.clone()));
+                }
+            }
+            300 => {
+                // Register one preset file from the original root.
+                let file = std::fs::read_dir(&self.preset_dir).ok().and_then(|rd| {
+                    rd.flatten().map(|e| e.path()).find(|p| {
+                        p.extension().is_some_and(|e| {
+                            matches!(e.to_str(), Some("milk") | Some("wgsl") | Some("fs"))
+                        })
+                    })
+                });
+                if let Some(file) = file {
+                    gviz_shell::logger::info(format!("SMOKE: presets_add({})", file.display()));
+                    enqueue(&mut |c| c.presets_add = Some(vec![file.clone()]));
+                } else {
+                    gviz_shell::logger::info("SMOKE: presets_add skipped (no candidate file)");
+                }
+            }
+            360 => {
+                gviz_shell::logger::info("SMOKE: beat_mode_set(Off) + dev off");
+                enqueue(&mut |c| {
+                    c.beat_mode_set = Some(BeatCutMode::Off);
+                    c.toggle_dev_mode = true;
+                });
+                self.test_script_done = true;
+                gviz_shell::logger::info("SMOKE: command script complete");
+            }
+            _ => {}
         }
     }
 
@@ -992,6 +1242,21 @@ impl Stage for VizStage {
                 PresetRepeatMode::Off => "Off",
                 PresetRepeatMode::Sequential => "Sequential",
                 PresetRepeatMode::Shuffle => "Shuffle",
+            };
+            status.beat_cuts = match self.beat_cuts.mode {
+                BeatCutMode::Off => "Off",
+                BeatCutMode::HardCut => "Hard",
+                BeatCutMode::GlitchCut => "Glitch",
+            };
+            status.dev_mode_active = self.dev_mode;
+            status.preset_root = self.preset_dir.to_string_lossy().to_string();
+            use crate::renderer::TransitionSpeed as Ts;
+            status.transition_speed = match self.transition_speed {
+                Ts::Slow => "Slow",
+                Ts::Standard => "Standard",
+                Ts::Fast => "Fast",
+                Ts::Random => "Random",
+                Ts::Custom(_) => "Custom",
             };
             if let Ok(mut state) = self.transient.lock() {
                 if state.hot_reload_error_frames_remaining > 0 {
