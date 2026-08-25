@@ -41,6 +41,9 @@ pub struct EffectRegistry {
     pub in_flight: Arc<Mutex<HashSet<String>>>,
     dev_mode: bool,
     last_preset_skipped_reason: Option<String>,
+    /// g-viz divergence (upstream-worthy): warn once per distinct skip
+    /// reason — `get_or_compile_effect` is probed several times per frame.
+    warned_skip_keys: HashSet<String>,
 }
 
 impl Default for EffectRegistry {
@@ -58,6 +61,7 @@ impl EffectRegistry {
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             dev_mode: false,
             last_preset_skipped_reason: None,
+            warned_skip_keys: HashSet::new(),
         }
     }
 
@@ -215,6 +219,11 @@ impl EffectRegistry {
         };
 
         let final_name = self.presets[idx].name.clone();
+
+        // Successful compile: allow a future failure of the same preset to
+        // warn again.
+        self.warned_skip_keys
+            .retain(|k| !k.starts_with(&format!("{final_name}: ")));
 
         // Insert into cache
         self.cache.push_back((final_name.clone(), effect));
@@ -442,7 +451,9 @@ impl EffectRegistry {
     }
 
     pub fn report_preset_skipped(&mut self, reason: String) {
-        tracing::warn!("preset skipped: {}", reason);
+        if self.warned_skip_keys.insert(reason.clone()) {
+            tracing::warn!("preset skipped: {}", reason);
+        }
         if self.dev_mode {
             self.last_preset_skipped_reason = Some(reason);
         }

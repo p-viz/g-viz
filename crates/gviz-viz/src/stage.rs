@@ -303,6 +303,9 @@ pub struct VizStage {
     _watcher: Option<RecommendedWatcher>,
     /// Deduplication guard so a failing preset logs once, not per frame.
     last_error_logged: Option<String>,
+    /// Activation failures dedup independently of render-path failures and
+    /// only clear when that index later activates successfully.
+    activation_failed_key: Option<String>,
     /// Frames since the published preset-name list was refreshed.
     frames_since_name_refresh: u32,
     /// Test hook: when `--auto-switch` is set, advance one preset every N
@@ -445,6 +448,7 @@ impl VizStage {
             render_cfg_shared,
             _watcher: watcher,
             last_error_logged: None,
+            activation_failed_key: None,
             frames_since_name_refresh: 0,
             auto_switch_secs: Self::env_auto_switch_secs(),
             auto_switch_accum: 0.0,
@@ -552,14 +556,23 @@ impl VizStage {
             let prev = reg.active_index();
             reg.activate(index);
             match reg.get_or_compile_effect(reg.active_index(), &device, &config) {
-                Ok(_) => {}
-                Err(e) => return Err((prev, e)),
+                Ok(_) => Ok(()),
+                Err(e) => Err((prev, e)),
             }
-            Ok(())
         });
-        if let Err((prev, e)) = previous {
-            gviz_shell::logger::error(format!("Preset activation failed: {e}"));
-            self.registry_owned(|reg| reg.activate(prev));
+        match previous {
+            Ok(()) => {
+                // Success: clear this index's failure memory.
+                self.activation_failed_key = None;
+            }
+            Err((prev, e)) => {
+                let key = format!("activation|{index}|{e}");
+                if self.activation_failed_key.as_deref() != Some(key.as_str()) {
+                    gviz_shell::logger::error(format!("Preset activation failed: {e}"));
+                    self.activation_failed_key = Some(key);
+                }
+                self.registry_owned(|reg| reg.activate(prev));
+            }
         }
     }
 
@@ -1142,6 +1155,11 @@ impl VizStage {
 
     /// Resolve the active effect reference (compile-on-demand) or `None` on
     /// failure. The registry lock guard must be held by the caller.
+    ///
+    /// Deliberately silent: this is probed several times per frame (render,
+    /// multi-pass/MilkDrop checks, FFT coefficients), so failure logging is
+    /// owned by the render path's one-shot dedup — see
+    /// `log_failure_once`/`last_error_logged`.
     fn resolve_effect<'a>(
         guard: &'a mut Option<EffectRegistry>,
         device: &wgpu::Device,
@@ -1149,15 +1167,12 @@ impl VizStage {
     ) -> Option<&'a mut Box<dyn VisualEffect>> {
         let reg = guard.as_mut()?;
         let idx = reg.active_index();
-        let name = reg.presets[idx % reg.presets.len()].name.clone();
-        match reg.get_or_compile_effect(idx, device, config) {
-            Ok(effect) => Some(effect),
-            Err(e) => {
-                gviz_shell::logger::error(format!("Preset '{name}' failed: {e}"));
-                None
-            }
-        }
+        reg.get_or_compile_effect(idx, device, config).ok()
     }
+
+    // Failure logging is owned by `render_scene` via a frame-local dedup key
+    // (`failure_key` → `last_error_logged`): resolve_effect is probed several
+    // times per frame, so it must stay silent.
 }
 
 impl Stage for VizStage {
@@ -1324,6 +1339,9 @@ impl Stage for VizStage {
         // presets render into their own textures each frame, then a
         // transition pass composites them into the scene target.
         let mut clear_transition = false;
+        // One-shot failure dedup for this frame's render path; written back
+        // to `last_error_logged` at the end.
+        let mut failure_key = self.last_error_logged.clone();
         {
             let at_view = &self.audio_texture.view;
             let at_fft_view = &self.audio_texture_isf_fft.view;
@@ -1341,6 +1359,7 @@ impl Stage for VizStage {
                     stage: &VizStage,
                     guard: &mut Option<EffectRegistry>,
                     config: &RenderConfig,
+                    failure_key: &mut Option<String>,
                     index: usize,
                     target_view: &wgpu::TextureView,
                 ) -> bool {
@@ -1354,12 +1373,16 @@ impl Stage for VizStage {
                     let effect = match reg.get_or_compile_effect(index, &stage.device, config) {
                         Ok(effect) => effect,
                         Err(e) => {
-                            gviz_shell::logger::error(format!(
-                                "Transition side {index} failed: {e}"
-                            ));
+                            let name = reg.presets[index % reg.presets.len()].name.clone();
+                            let key = format!("{name}|{e}");
+                            if failure_key.as_deref() != Some(key.as_str()) {
+                                gviz_shell::logger::error(format!("Preset '{name}' failed: {e}"));
+                                *failure_key = Some(key);
+                            }
                             return false;
                         }
                     };
+                    *failure_key = None;
                     effect.update(
                         &stage.queue,
                         &stage.features,
@@ -1398,10 +1421,25 @@ impl Stage for VizStage {
                     }
                     true
                 }
-                let old_ok =
-                    render_into(encoder, self, &mut guard, &config, old_index, &t.old_view);
+                let old_ok = render_into(
+                    encoder,
+                    self,
+                    &mut guard,
+                    &config,
+                    &mut failure_key,
+                    old_index,
+                    &t.old_view,
+                );
                 let new_ok = old_ok
-                    && render_into(encoder, self, &mut guard, &config, new_index, &t.new_view);
+                    && render_into(
+                        encoder,
+                        self,
+                        &mut guard,
+                        &config,
+                        &mut failure_key,
+                        new_index,
+                        &t.new_view,
+                    );
 
                 if old_ok && new_ok {
                     let uniforms = crate::renderer::TransitionUniforms::new(
@@ -1450,8 +1488,21 @@ impl Stage for VizStage {
                     self.transition = Some(t);
                 }
             } else {
-                match Self::resolve_effect(&mut guard, &device, &config) {
+                // Resolve with the preset name captured for one-shot failure
+                // logging (resolve_effect itself is deliberately silent — it
+                // is probed several times per frame).
+                let (resolved, fail_info) = {
+                    let reg = guard.as_mut().expect("registry present");
+                    let idx = reg.active_index();
+                    let name = reg.presets[idx % reg.presets.len()].name.clone();
+                    match reg.get_or_compile_effect(idx, &device, &config) {
+                        Ok(effect) => (Some(effect), None),
+                        Err(e) => (None, Some((name, e))),
+                    }
+                };
+                match resolved {
                     Some(effect) => {
+                        failure_key = None;
                         effect.update(
                             &self.queue,
                             &self.features,
@@ -1490,6 +1541,12 @@ impl Stage for VizStage {
                         }
                     }
                     None => {
+                        let (name, e) = fail_info.expect("failure info present on None");
+                        let key = format!("{name}|{e}");
+                        if failure_key.as_deref() != Some(key.as_str()) {
+                            gviz_shell::logger::error(format!("Preset '{name}' failed: {e}"));
+                            failure_key = Some(key);
+                        }
                         self.fallback.update(
                             &self.queue,
                             &self.features,
@@ -1507,6 +1564,7 @@ impl Stage for VizStage {
         if clear_transition {
             self.transition = None;
         }
+        self.last_error_logged = failure_key;
 
         // ---- Multi-pass feedback rotation after render (t-viz parity).
         if use_multi_pass {

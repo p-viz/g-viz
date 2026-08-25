@@ -78,6 +78,7 @@ origin).
 | t-viz renderer/{bindings,pipeline,render_graph,uniform}.rs | gviz-viz renderer/ | verbatim (gpu.rs/texture.rs deferred; f32_to_f16_bits extracted to renderer/f16.rs) |
 | t-viz vis/{effect_trait,bind_group}.rs | gviz-viz vis/ | verbatim |
 | t-viz vis/{equaliser_bars,spectrogram,glitch}.rs | gviz-viz vis/ | verbatim |
+| t-viz vis/effect_registry.rs | gviz-viz vis/ | verbatim + one divergence: `report_preset_skipped` warns once per distinct reason (hosts probe `get_or_compile_effect` several times per frame) |
 | t-viz vis/dynamic_effect.rs + {wgsl_effect,shadertoy_effect,isf_effect,isf_uniform,milkdrop_effect,milkdrop_pipelines,geom_pipelines,texture_registry,shadertoy_textures}.rs | gviz-viz vis/ | verbatim; two cosmetic clippy fixes applied upstream-worthy (unused mut, needless borrow) |
 | t-viz shaders/*.rs | gviz-viz shaders/ | verbatim; transpilation delegates to l-viz (contract MilkDrop, WGSL-IN Shadertoy/ISF) |
 | t-viz assets/{shadertoy,textures} | gviz-viz assets/ | embedded via include_bytes (3.25 MiB total) |
