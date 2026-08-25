@@ -624,20 +624,12 @@ fn draw_settings_window(
             }
 
             let mut interval = config.preset_interval.min(120) as i32;
-            {
-                let fmt: dear_imgui_rs::NumericFormat<i32> =
-                    "%ds".try_into().expect("valid numeric format");
-                ui.slider_config("Advance Interval", 0, 120)
-                    .display_format(fmt)
-                    .build(&mut interval);
-            }
-            if ui.is_item_deactivated_after_edit() {
+            if ui.slider_i32("Advance Interval", &mut interval, 0, 120) {
                 actions.preset_interval = Some(interval as u64);
                 // Live: the stage re-reads settings each frame.
                 if let Ok(mut settings) = shared.settings.lock() {
                     settings.preset_interval_secs = interval as u64;
                 }
-                logger::info(format!("Preset auto-advance interval: {interval}s"));
             }
 
             ui.separator();
@@ -680,16 +672,10 @@ fn draw_settings_window(
                 actions.vsync_mode = Some(selected as i32);
             }
 
-            let fps_format: dear_imgui_rs::NumericFormat<i32> = if config.target_fps == 0 {
-                "%d".try_into().expect("valid numeric format")
-            } else {
-                "%d FPS".try_into().expect("valid numeric format")
-            };
             let mut fps = config.target_fps;
-            ui.slider_config("Target FPS Cap", 0, 360)
-                .display_format(fps_format)
-                .build(&mut fps);
-            if ui.is_item_deactivated_after_edit() {
+            // Plain slider + commit-on-change: applies live every drag frame
+            // (the shell pacer picks it up immediately and persists).
+            if ui.slider_i32("Target FPS Cap", &mut fps, 0, 360) {
                 actions.target_fps = Some(fps);
             }
 

@@ -908,27 +908,6 @@ impl VizStage {
 
     /// Apply pending UI commands (presets, playlist, transport toggles).
     fn consume_commands(&mut self) {
-        let cmds = {
-            let Ok(mut c) = self.links.commands.lock() else {
-                return;
-            };
-            (
-                c.preset_dir,
-                c.preset_set.take(),
-                c.playlist_set.take(),
-                c.playlist_play.take(),
-                std::mem::take(&mut c.next_track),
-                std::mem::take(&mut c.prev_track),
-                std::mem::take(&mut c.toggle_shuffle),
-                std::mem::take(&mut c.cycle_repeat),
-                std::mem::take(&mut c.toggle_preset_shuffle),
-                std::mem::take(&mut c.cycle_preset_repeat),
-                c.preset_root_set.take(),
-                c.presets_add.take(),
-                c.beat_mode_set.take(),
-                std::mem::take(&mut c.toggle_dev_mode),
-            )
-        };
         let (
             dir,
             set,
@@ -944,8 +923,29 @@ impl VizStage {
             presets_add,
             beat_set,
             tog_dev,
-        ) = cmds;
-
+        ) = {
+            let Ok(mut c) = self.links.commands.lock() else {
+                return;
+            };
+            (
+                // NOTE: preset_dir MUST be reset here — a stale ±1 would
+                // switch one preset per frame forever.
+                std::mem::take(&mut c.preset_dir),
+                c.preset_set.take(),
+                c.playlist_set.take(),
+                c.playlist_play.take(),
+                std::mem::take(&mut c.next_track),
+                std::mem::take(&mut c.prev_track),
+                std::mem::take(&mut c.toggle_shuffle),
+                std::mem::take(&mut c.cycle_repeat),
+                std::mem::take(&mut c.toggle_preset_shuffle),
+                std::mem::take(&mut c.cycle_preset_repeat),
+                c.preset_root_set.take(),
+                c.presets_add.take(),
+                c.beat_mode_set.take(),
+                std::mem::take(&mut c.toggle_dev_mode),
+            )
+        };
         if let Some(files) = playlist_set {
             self.playlist.set_playlist(files);
             gviz_shell::logger::info(format!(
