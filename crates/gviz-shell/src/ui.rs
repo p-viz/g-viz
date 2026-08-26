@@ -6,7 +6,7 @@
 //! wgpu renderer records draw commands — exactly the split the upstream
 //! example uses.
 
-use dear_imgui_rs::{ConfigFlags, Context};
+use dear_imgui_rs::{ConfigFlags, Context, FontId, fonts::FontSource};
 use dear_imgui_sdl3::Sdl3PlatformBackend;
 use dear_imgui_wgpu::{FramebufferExtent, WgpuInitInfo, WgpuRenderer};
 use sdl3::video::Window;
@@ -50,6 +50,40 @@ pub unsafe fn init_platform(
 ) -> Result<Sdl3PlatformBackend, UiError> {
     #[allow(unsafe_op_in_unsafe_fn)]
     Sdl3PlatformBackend::init_for_other(imgui, window).map_err(|e| UiError::Platform(e.to_string()))
+}
+
+/// Merge a system TrueType font into the atlas for use by the info bar's
+/// t-viz-style block glyphs (`│ █ ░`), which the embedded default font does
+/// not cover. Returns an atlas-validated handle; `None` when no candidate
+/// font exists (the bar then falls back to ASCII glyphs at draw time).
+pub fn load_bar_font(imgui: &mut Context) -> Option<FontId> {
+    const CANDIDATES: &[&str] = &[
+        // Windows — Consola keeps the terminal aesthetic.
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        // Linux
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
+        // macOS — plain TTFs only (.ttc collections are not load-safe here).
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/Library/Fonts/Arial.ttf",
+    ];
+
+    for path in CANDIDATES {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        // The atlas may retain the data pointer beyond add_font (glyphs load
+        // on demand), so the buffer is intentionally leaked for the process
+        // lifetime — one small one-time cost for guaranteed validity.
+        let data: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        // SAFETY: complete font file read from disk, never mutated.
+        let source = unsafe { FontSource::ttf_data(data) };
+        return Some(imgui.font_atlas().add_font(&[source]));
+    }
+    None
 }
 
 /// Initialize the wgpu renderer backend against an existing context.

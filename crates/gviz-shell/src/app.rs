@@ -105,6 +105,9 @@ pub struct Application<S: Stage> {
     last_frame: Instant,
     pixel_size: (u32, u32),
 
+    /// Atlas handle for the info-bar system font (see [`ui::load_bar_font`]).
+    bar_font: Option<dear_imgui_rs::FontId>,
+
     // application-provided hooks
     draw_ui: DrawUiFn,
     on_file_drop: Option<OnFileDropFn>,
@@ -166,18 +169,20 @@ impl<S: Stage> Application<S> {
         // Dear ImGui (platform + wgpu renderer backends).
         // SAFETY: `window` outlives the platform backend by field drop order.
         #[allow(unsafe_op_in_unsafe_fn)]
-        let imgui_ctx = || -> Result<(Context, Sdl3PlatformBackend, WgpuRenderer), ui::UiError> {
-            let mut ctx = ui::create_context(scale);
-            let platform = unsafe { ui::init_platform(&mut ctx, &window) }?;
-            let wgpu_renderer = ui::init_renderer(
-                renderer.device_clone(),
-                renderer.queue_clone(),
-                format,
-                &mut ctx,
-            )?;
-            Ok((ctx, platform, wgpu_renderer))
-        }();
-        let (imgui, platform, wgpu_renderer) = imgui_ctx?;
+        let imgui_ctx =
+            || -> Result<(Context, Sdl3PlatformBackend, WgpuRenderer, Option<dear_imgui_rs::FontId>), ui::UiError> {
+                let mut ctx = ui::create_context(scale);
+                let bar_font = ui::load_bar_font(&mut ctx);
+                let platform = unsafe { ui::init_platform(&mut ctx, &window) }?;
+                let wgpu_renderer = ui::init_renderer(
+                    renderer.device_clone(),
+                    renderer.queue_clone(),
+                    format,
+                    &mut ctx,
+                )?;
+                Ok((ctx, platform, wgpu_renderer, bar_font))
+            }();
+        let (imgui, platform, wgpu_renderer, bar_font) = imgui_ctx?;
 
         // Show only after rendering is ready (no flash).
         window.show();
@@ -195,6 +200,7 @@ impl<S: Stage> Application<S> {
             config_path,
             last_frame: Instant::now(),
             pixel_size: size,
+            bar_font,
             draw_ui,
             on_file_drop: None,
             on_key: None,
@@ -212,6 +218,12 @@ impl<S: Stage> Application<S> {
     /// Register the keyboard shortcut hook (see [`OnKeyFn`]).
     pub fn set_on_key(&mut self, f: OnKeyFn) {
         self.on_key = Some(f);
+    }
+
+    /// Atlas handle for the merged info-bar font, if a system candidate was
+    /// found. Valid for the lifetime of the ImGui context.
+    pub fn bar_font(&self) -> Option<dear_imgui_rs::FontId> {
+        self.bar_font
     }
 
     /// Main loop: poll events → skip when occluded → resize → update →

@@ -63,6 +63,8 @@ pub struct PlaybackStatus {
     pub track_album: String,
     pub codec: String,
     pub sample_rate: u32,
+    /// Channel count for the info-bar codec readout (0 = unknown).
+    pub channels: u16,
     pub source: Source,
     /// Active preset info for the browser UI.
     pub preset_name: String,
@@ -80,6 +82,8 @@ pub struct PlaybackStatus {
     pub repeat_mode: u8,
     /// Preset auto-advance mode label: "Off" | "Sequential" | "Shuffle".
     pub preset_repeat: &'static str,
+    /// Independent preset-shuffle flag (info-bar ` S` indicator).
+    pub preset_shuffle: bool,
     /// Active beat-cut mode label: "Off" | "Hard" | "Glitch".
     pub beat_cuts: &'static str,
     /// Whether hot-reload watching is currently active.
@@ -892,6 +896,7 @@ impl VizStage {
                     track_album: meta.as_ref().map(|m| m.album.clone()).unwrap_or_default(),
                     codec: format.codec_name.clone(),
                     sample_rate: format.sample_rate,
+                    channels: format.channels,
                     source: Source::File,
                     ..PlaybackStatus::default()
                 };
@@ -1265,6 +1270,7 @@ impl Stage for VizStage {
                 PresetRepeatMode::Sequential => "Sequential",
                 PresetRepeatMode::Shuffle => "Shuffle",
             };
+            status.preset_shuffle = self.preset_state.preset_shuffle;
             status.beat_cuts = match self.beat_cuts.mode {
                 BeatCutMode::Off => "Off",
                 BeatCutMode::HardCut => "Hard",
