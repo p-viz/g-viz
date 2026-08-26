@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use dear_imgui_rs::{Condition, Ui};
-use gviz_shell::app::{Application, UiActions};
+use gviz_shell::app::{Application, KeyActions, UiActions};
 use gviz_shell::config::Config;
 use gviz_shell::logger::{self, LogLevel};
 use gviz_viz::audio::{AudioEngine, scan};
@@ -15,10 +15,20 @@ use gviz_viz::stage::{PlaybackStatus, Source, StageCommands, StageLinks, StageSe
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod info_bar;
+mod keys;
+
+/// Seek step for `[` / `]` (t-viz AUDIO-04 parity).
+const SEEK_STEP_SECS: f64 = 5.0;
+
 /// Overlay UI state shared between frames.
 struct OverlayState {
     show_log_console: bool,
     media_path: String,
+    /// Bottom metadata info bar visibility (`i` toggles).
+    show_info_bar: bool,
+    /// Accumulated animation clock for field cycling + marquee.
+    info_time: f32,
 }
 
 /// Handles shared between the UI closure and the stage.
@@ -73,6 +83,76 @@ fn fmt_time(secs: f64) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
+/// Execute a keyboard [`keys::Command`] exactly like its Transport /
+/// Presets-window button counterpart. Returns shell-level actions (quit).
+fn handle_key_command(
+    shared: &Shared,
+    overlay: &Mutex<OverlayState>,
+    cmd: keys::Command,
+) -> KeyActions {
+    use keys::Command;
+    match cmd {
+        Command::Quit => KeyActions { quit: true },
+        Command::PlayPause => {
+            let playing = shared.status.lock().map(|s| s.playing).unwrap_or(false);
+            let mut engine = shared.audio.lock().expect("audio engine poisoned");
+            if playing {
+                engine.pause();
+            } else if let Err(e) = engine.play() {
+                logger::warning(format!("Play failed: {e}"));
+            }
+            KeyActions::default()
+        }
+        Command::SeekForward => {
+            let elapsed = shared.status.lock().map(|s| s.elapsed).unwrap_or(0.0);
+            seek_to(shared, elapsed + SEEK_STEP_SECS);
+            KeyActions::default()
+        }
+        Command::SeekBackward => {
+            let elapsed = shared.status.lock().map(|s| s.elapsed).unwrap_or(0.0);
+            seek_to(shared, elapsed - SEEK_STEP_SECS);
+            KeyActions::default()
+        }
+        Command::ToggleInfo => {
+            if let Ok(mut state) = overlay.lock() {
+                state.show_info_bar = !state.show_info_bar;
+                logger::debug(format!(
+                    "Info bar {}",
+                    if state.show_info_bar {
+                        "shown"
+                    } else {
+                        "hidden"
+                    }
+                ));
+            }
+            KeyActions::default()
+        }
+        Command::NextTrack
+        | Command::PreviousTrack
+        | Command::ToggleShuffle
+        | Command::ToggleRepeat
+        | Command::PresetModeCycle
+        | Command::PresetShuffle
+        | Command::PresetPrev
+        | Command::PresetNext => {
+            if let Ok(mut c) = shared.commands.lock() {
+                match cmd {
+                    Command::NextTrack => c.next_track = true,
+                    Command::PreviousTrack => c.prev_track = true,
+                    Command::ToggleShuffle => c.toggle_shuffle = true,
+                    Command::ToggleRepeat => c.cycle_repeat = true,
+                    Command::PresetModeCycle => c.cycle_preset_repeat = true,
+                    Command::PresetShuffle => c.toggle_preset_shuffle = true,
+                    Command::PresetPrev => c.preset_dir -= 1,
+                    Command::PresetNext => c.preset_dir += 1,
+                    _ => unreachable!("matched above"),
+                }
+            }
+            KeyActions::default()
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let shared = Shared {
         audio: Arc::new(Mutex::new(AudioEngine::new())),
@@ -81,21 +161,30 @@ fn main() -> Result<()> {
         commands: Arc::new(Mutex::new(StageCommands::default())),
     };
 
-    let overlay = Mutex::new(OverlayState {
+    let overlay = Arc::new(Mutex::new(OverlayState {
         show_log_console: false,
         media_path: String::new(),
-    });
+        show_info_bar: true,
+        info_time: 0.0,
+    }));
 
     let draw_shared = shared.clone();
+    let draw_overlay = Arc::clone(&overlay);
     let draw_ui = Box::new(
-        move |ui: &Ui, _delta: f32, refresh_hz: f32, config: &Config| -> UiActions {
+        move |ui: &Ui, delta: f32, refresh_hz: f32, config: &Config| -> UiActions {
             let mut actions = UiActions::default();
-            let mut state = overlay.lock().expect("overlay mutex poisoned");
+            let mut state = draw_overlay.lock().expect("overlay mutex poisoned");
             let status_snapshot = draw_shared
                 .status
                 .lock()
                 .expect("status mutex poisoned")
                 .clone();
+
+            // Info bar first so the movable windows layer above it.
+            if state.show_info_bar {
+                state.info_time += delta;
+                info_bar::draw_info_bar(ui, &status_snapshot, state.info_time);
+            }
 
             draw_transport_window(ui, &draw_shared, &mut state, &status_snapshot);
             draw_settings_window(
@@ -238,6 +327,18 @@ fn main() -> Result<()> {
     logger::info("g-viz starting");
     let mut app = Application::new(stage_factory, draw_ui)?;
     app.set_on_file_drop(on_drop);
+
+    // Keyboard shortcuts (t-viz keymap parity) drive the same command
+    // channel as the UI buttons.
+    let key_shared = shared.clone();
+    let key_overlay = Arc::clone(&overlay);
+    app.set_on_key(Box::new(move |code, mods| {
+        match keys::map_key(code, mods) {
+            Some(cmd) => handle_key_command(&key_shared, &key_overlay, cmd),
+            None => KeyActions::default(),
+        }
+    }));
+
     let result = app.run();
     // Ordered teardown regardless of loop outcome.
     app.shutdown();
@@ -494,6 +595,10 @@ fn draw_transport_window(
 
             ui.separator();
             ui.text("Drop an audio file onto the window to play it.");
+            ui.text_wrapped(
+                "Keys: p pause · s shuffle · r repeat · n/b track · [ ] seek \
+                 · S/R preset · { } preset · i info bar · q quit",
+            );
         });
 }
 

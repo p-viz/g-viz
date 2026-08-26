@@ -1107,6 +1107,7 @@ dependencies = [
  "gviz-shell",
  "gviz-viz",
  "rfd",
+ "sdl3",
 ]
 
 [[package]]

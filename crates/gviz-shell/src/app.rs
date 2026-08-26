@@ -74,6 +74,20 @@ pub type StageFactory<S> = Box<
 /// Callback invoked for files dropped onto the window.
 pub type OnFileDropFn = Box<dyn FnMut(&str)>;
 
+/// Shell-level actions requested by the keyboard hook.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyActions {
+    /// Exit the main loop.
+    pub quit: bool,
+}
+
+/// Keyboard hook: invoked for each non-repeat key press while ImGui is not
+/// capturing keyboard input (e.g. no text field focused). Receives the
+/// SDL keycode and modifier mask; returns requested shell actions. All
+/// application-level shortcuts live in the hook, mirroring how all widget
+/// handling lives in [`DrawUiFn`].
+pub type OnKeyFn = Box<dyn FnMut(sdl3::keyboard::Keycode, sdl3::keyboard::Mod) -> KeyActions>;
+
 pub struct Application<S: Stage> {
     // --- dropped first (reference the window via raw handles) ---
     renderer: Option<Renderer>,
@@ -94,6 +108,7 @@ pub struct Application<S: Stage> {
     // application-provided hooks
     draw_ui: DrawUiFn,
     on_file_drop: Option<OnFileDropFn>,
+    on_key: Option<OnKeyFn>,
 
     // --- dropped last ---
     window: Option<sdl3::video::Window>,
@@ -182,6 +197,7 @@ impl<S: Stage> Application<S> {
             pixel_size: size,
             draw_ui,
             on_file_drop: None,
+            on_key: None,
             window: Some(window),
             _video: video,
             _sdl: sdl,
@@ -191,6 +207,11 @@ impl<S: Stage> Application<S> {
     /// Register a callback for files dropped onto the window.
     pub fn set_on_file_drop(&mut self, f: OnFileDropFn) {
         self.on_file_drop = Some(f);
+    }
+
+    /// Register the keyboard shortcut hook (see [`OnKeyFn`]).
+    pub fn set_on_key(&mut self, f: OnKeyFn) {
+        self.on_key = Some(f);
     }
 
     /// Main loop: poll events → skip when occluded → resize → update →
@@ -214,6 +235,24 @@ impl<S: Stage> Application<S> {
                     win_event: WindowEvent::CloseRequested,
                     ..
                 } = event
+                {
+                    return Ok(());
+                }
+                // Keyboard shortcuts: non-repeat presses only, skipped while
+                // ImGui wants the keyboard (text fields / widget nav).
+                // Matched before DropFile, which partially moves `event`.
+                if let Event::KeyDown {
+                    keycode: Some(code),
+                    keymod,
+                    repeat: false,
+                    ..
+                } = event
+                    && !self
+                        .imgui
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.io().want_capture_keyboard())
+                    && let Some(hook) = self.on_key.as_mut()
+                    && hook(code, keymod).quit
                 {
                     return Ok(());
                 }
