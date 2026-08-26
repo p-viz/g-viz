@@ -248,7 +248,7 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
         return;
     }
 
-    let margin = 8.0;
+    let margin = 38.0;
     let inner_h = ui.frame_height_with_spacing();
     let bar_w = disp_w - margin * 2.0;
     let pos_y = disp_h - margin - inner_h;
@@ -284,11 +284,12 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
                     status.track.clone()
                 };
                 let px = ui.calc_text_size(&text)[0];
-                let max = visible_chars(text.chars().count(), px, w);
-                put(ui, 0.0, &scroll_text(&text, max, info_time), WHITE);
+                let max = visible_chars(text.chars().count(), px, (w - sp_px * 2.0).max(sp_px));
+                put(ui, sp_px, &scroll_text(&text, max, info_time), WHITE);
                 return;
             }
 
+            let preset_left = sp_px * 2.0;
             let preset_w = w * 30.0 / 100.0;
             let sep_x = preset_w;
             let audio_x = sep_x + sp_px * 2.0;
@@ -299,12 +300,16 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
                 // Special-message slot: registry/hot-reload error, truncated.
                 let msg = format!("[ERROR] {err}");
                 let px = ui.calc_text_size(&msg)[0];
-                let max = visible_chars(msg.chars().count(), px, preset_right);
-                put(ui, 0.0, &text_take(&msg, max), WHITE);
+                let max = visible_chars(
+                    msg.chars().count(),
+                    px,
+                    (preset_right - preset_left).max(sp_px),
+                );
+                put(ui, preset_left, &text_take(&msg, max), WHITE);
             } else if !status.preset_name.is_empty() {
                 let prefix = "Preset: ";
-                put(ui, 0.0, prefix, WHITE);
-                let prefix_end = ui.calc_text_size(prefix)[0];
+                put(ui, preset_left, prefix, WHITE);
+                let prefix_end = preset_left + ui.calc_text_size(prefix)[0];
 
                 let suffix = preset_suffix(status.preset_shuffle, status.preset_repeat == "Off");
                 let suffix_px = ui.calc_text_size(&suffix)[0];

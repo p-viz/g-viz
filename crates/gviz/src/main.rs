@@ -63,7 +63,6 @@ where
 /// Overlay UI state shared between frames.
 struct OverlayState {
     show_log_console: bool,
-    media_path: String,
     /// Bottom metadata info bar visibility (`i` toggles).
     show_info_bar: bool,
     /// Accumulated animation clock for field cycling + marquee.
@@ -204,7 +203,6 @@ fn main() -> Result<()> {
 
     let overlay = Arc::new(Mutex::new(OverlayState {
         show_log_console: false,
-        media_path: String::new(),
         show_info_bar: true,
         info_time: 0.0,
         pending_preset_dir: None,
@@ -231,13 +229,7 @@ fn main() -> Result<()> {
                 info_bar::draw_info_bar(ui, &status_snapshot, state.info_time);
             }
 
-            draw_transport_window(
-                ui,
-                &draw_shared,
-                &draw_overlay,
-                &mut state,
-                &status_snapshot,
-            );
+            draw_transport_window(ui, &draw_shared, &status_snapshot);
             draw_settings_window(
                 ui,
                 &draw_shared,
@@ -403,13 +395,7 @@ fn main() -> Result<()> {
 // Transport window
 // ---------------------------------------------------------------------------
 
-fn draw_transport_window(
-    ui: &Ui,
-    shared: &Shared,
-    overlay: &Arc<Mutex<OverlayState>>,
-    state: &mut OverlayState,
-    status: &PlaybackStatus,
-) {
+fn draw_transport_window(ui: &Ui, shared: &Shared, status: &PlaybackStatus) {
     ui.window("Transport")
         .size([420.0, 0.0], Condition::FirstUseEver)
         .build(|| {
@@ -532,7 +518,6 @@ fn draw_transport_window(
             const MEDIA_FILTER: &str = "Media (audio / playlist)";
             if ui.button("Load…") {
                 let shared = shared.clone();
-                let overlay = Arc::clone(overlay);
                 spawn_dialog(move || {
                     let picked = rfd::FileDialog::new()
                         .add_filter(
@@ -567,9 +552,6 @@ fn draw_transport_window(
                             } else {
                                 load_and_play(&shared, &path_str);
                             }
-                            if let Ok(mut state) = overlay.lock() {
-                                state.media_path = path_str;
-                            }
                         }
                         None => logger::debug("Load cancelled"),
                     }
@@ -578,14 +560,12 @@ fn draw_transport_window(
             ui.same_line();
             if ui.button("Load Folder…") {
                 let shared = shared.clone();
-                let overlay = Arc::clone(overlay);
                 spawn_dialog(move || {
                     let picked = rfd::FileDialog::new()
                         .set_title("Load folder of media")
                         .pick_folder();
                     match picked {
                         Some(dir) => {
-                            let dir_str = dir.to_string_lossy().to_string();
                             let files = scan::scan_audio_files(&dir, true);
                             if files.is_empty() {
                                 logger::warning(format!(
@@ -599,36 +579,13 @@ fn draw_transport_window(
                                 ));
                                 load_playlist(&shared, files, 0);
                             }
-                            if let Ok(mut state) = overlay.lock() {
-                                state.media_path = dir_str;
-                            }
                         }
                         None => logger::debug("Load Folder cancelled"),
                     }
                 });
             }
 
-            // Manual path entry stays as a fallback for network shares etc.
-            ui.set_next_item_width(-70.0);
-            let mut path = state.media_path.clone();
-            if ui.input_text("##media_path", &mut path).build() {
-                state.media_path = path;
-            }
             ui.same_line();
-            if ui.button("Load Path") && !state.media_path.is_empty() {
-                let p = std::path::PathBuf::from(&state.media_path);
-                if p.is_dir() {
-                    let files = scan::scan_audio_files(&p, true);
-                    if files.is_empty() {
-                        logger::warning(format!("No supported audio files in {}", p.display()));
-                    } else {
-                        load_playlist(shared, files, 0);
-                    }
-                } else {
-                    load_and_play(shared, &state.media_path);
-                }
-            }
-
             if ui.button("Loopback") {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 match engine.start_loopback() {
@@ -813,13 +770,8 @@ fn draw_settings_window(
                 actions.transition_speed = Some(value);
             }
 
-            let mut interval = config.preset_interval.min(120) as i32;
-            if ui.slider_i32("Advance Interval", &mut interval, 0, 120) {
-                let clamped = gviz_shell::config::clamp_preset_interval(interval as u64) as i32;
-                // Snap UI to clamped value (2-4 snap to 5; 0/1 stay).
-                if clamped != interval {
-                    interval = clamped;
-                }
+            let mut interval = (config.preset_interval as i32).clamp(5, 120);
+            if ui.slider_i32("Advance Interval", &mut interval, 5, 120) {
                 actions.preset_interval = Some(interval as u64);
                 // Live: the stage re-reads settings each frame.
                 if let Ok(mut settings) = shared.settings.lock() {
@@ -867,10 +819,20 @@ fn draw_settings_window(
                 actions.vsync_mode = Some(selected as i32);
             }
 
-            let mut fps = config.target_fps;
+            let max_fps = if refresh_hz > 0.0 {
+                (refresh_hz.round() as i32).max(30)
+            } else {
+                240
+            };
+            const MIN_FPS: i32 = 30;
+            let mut fps = if config.target_fps <= 0 {
+                max_fps
+            } else {
+                config.target_fps.clamp(MIN_FPS, max_fps)
+            };
             // Plain slider + commit-on-change: applies live every drag frame
             // (the shell pacer picks it up immediately and persists).
-            if ui.slider_i32("Target FPS Cap", &mut fps, 0, 360) {
+            if ui.slider_i32("Target FPS Cap", &mut fps, MIN_FPS, max_fps) {
                 actions.target_fps = Some(fps);
             }
 
