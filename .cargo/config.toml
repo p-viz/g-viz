@@ -1,0 +1,11 @@
+[target.'cfg(all(unix, not(target_os = "macos")))']
+rustflags = [
+    "-C", "link-arg=-Wl,-rpath,$ORIGIN",
+    "-C", "link-arg=-Wl,-rpath,$ORIGIN/..",
+]
+
+[target.'cfg(target_os = "macos")']
+rustflags = [
+    "-C", "link-arg=-Wl,-rpath,@executable_path",
+    "-C", "link-arg=-Wl,-rpath,@executable_path/..",
+]

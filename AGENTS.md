@@ -106,6 +106,9 @@ origin).
 
 - Windows: sdl3 build script places `SDL3.dll` next to the binary under
   `target/debug`; no PATH edits needed for `cargo run`.
+- Linux/macOS: `.cargo/config.toml` sets `-Wl,-rpath,$ORIGIN` and `$ORIGIN/..`
+  (or `@executable_path` on macOS) so binaries and test harnesses resolve
+  `libSDL3.so.0` placed next to the binary without requiring `LD_LIBRARY_PATH`.
 
 ## Known phase-1 placeholders
 
