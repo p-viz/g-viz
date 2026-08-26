@@ -4,7 +4,7 @@
 //! section-for-section on a single strip:
 //!
 //! ```text
-//! Preset: ⟨scrolling name⟩      S R │ Audio: ⟨cycling tags⟩  [>] S ( ) 01:23 / 04:56 ███████░░░  MP3  |  44100 Hz  |  Stereo
+//! Preset: ⟨scrolling name⟩      S R │ Audio: ⟨cycling tags⟩  [>] S ( ) 01:23 / 04:56  MP3  |  44100 Hz  |  Stereo
 //! ```
 //!
 //! - Left 30 %: `Preset: ` prefix, marquee-scrolled preset name, right-aligned
@@ -13,64 +13,40 @@
 //! - Grey `│` separator, then the audio section: `Audio: ` prefix cycling the
 //!   non-empty Track:/Album:/Artist: tags every [`FIELD_CYCLE_SECS`] with
 //!   filename fallback ("No metadata" when idle), right-aligned playback
-//!   indicator `[>]`/`[||]`, shuffle/repeat indicators, mm:ss / mm:ss, a
-//!   10-character progress bar, and the codec readout for file playback.
-//!   Loopback/Mic collapse to `PASSTHROUGH` (no bar/codec), matching t-viz.
+//!   indicator `[>]`/`[||]`, shuffle/repeat indicators, mm:ss / mm:ss, and
+//!   the codec readout for file playback. Loopback/Mic collapse to
+//!   `PASSTHROUGH` (no codec), matching t-viz. Progress bar is t-viz only;
+//!   track time suffices for the GUI.
 //!
 //! Documented deviations: g-viz publishes no skipped-preset counter and has
 //! no demo mode, so those t-viz message slots are absent; loading/quit states
-//! are not published so the indicator is two-state.
+//! are not published so the indicator is two-state. Progress bar omitted
+//! (GUI track time suffices).
 //!
 //! Frame counts from t-viz (at 60 fps) become seconds/quantized frames so
 //! behaviour is refresh-rate independent yet boundary-exact.
 
-use dear_imgui_rs::{Condition, FontId, Ui, WindowFlags};
+use dear_imgui_rs::{Condition, Ui, WindowFlags};
 use gviz_viz::stage::{PlaybackStatus, Source};
 
 /// Seconds each metadata field stays on screen (t-viz: 180 frames @ 60 fps).
 pub const FIELD_CYCLE_SECS: f32 = 3.0;
-/// Progress-bar width in characters (t-viz BAR_WIDTH).
-const BAR_WIDTH: usize = 10;
 /// Horizontal window padding assumed inside the strip (ImGui default ≈ 2×8 px).
 const HPAD_TOTAL_PX: f32 = 16.0;
 
-// Atlas handle for the merged system font installed at startup
-// ([`install_bar_font`]). Thread-local because ImGui handles are
-// deliberately non-`Send` and the whole UI runs on one thread.
-thread_local! {
-    static BAR_FONT: std::cell::RefCell<Option<FontId>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Install the merged system-font handle created at shell init
-/// (`Application::bar_font`); `None` when no candidate font exists.
-/// Called once before the main loop starts.
-pub fn install_bar_font(id: Option<FontId>) {
-    BAR_FONT.with(|cell| *cell.borrow_mut() = id);
-}
-
-/// Glyph set for the strip's block elements. Unicode blocks when the active
-/// font covers them, ASCII stand-ins otherwise (missing glyphs render as '?'
-/// in ImGui, so width-comparing against a literal '?' detects support).
+/// Glyph for the strip separator. Unicode when the font covers it, ASCII
+/// fallback otherwise (missing glyphs render as '?' in ImGui, so width-
+/// comparing against a literal '?' detects support).
 pub struct BarGlyphs {
     pub separator: &'static str,
-    pub fill: &'static str,
-    pub empty: &'static str,
 }
 
 fn pick_glyphs(ui: &Ui) -> BarGlyphs {
     let supported = |ch: &str| ui.calc_text_size(ch)[0] - ui.calc_text_size("?")[0] > 0.01;
-    if supported("█") && supported("░") && supported("│") {
-        BarGlyphs {
-            separator: "│",
-            fill: "█",
-            empty: "░",
-        }
+    if supported("│") {
+        BarGlyphs { separator: "│" }
     } else {
-        BarGlyphs {
-            separator: "|",
-            fill: "#",
-            empty: "·",
-        }
+        BarGlyphs { separator: "|" }
     }
 }
 
@@ -205,18 +181,9 @@ pub fn format_duration(secs: Option<f64>) -> String {
     }
 }
 
-/// Ten-cell progress bar of filled/empty cells (t-viz uses `█` / `░`).
-pub fn progress_bar_with(fill: &str, empty: &str, progress: f64) -> String {
-    let filled = ((progress.clamp(0.0, 1.0)) * BAR_WIDTH as f64).round() as usize;
-    let mut bar = String::new();
-    for i in 0..BAR_WIDTH {
-        bar.push_str(if i < filled { fill } else { empty });
-    }
-    bar
-}
-
-/// Right-hand audio suffix: play state, mode indicators, clocks, progress
-/// bar — or the t-viz PASSTHROUGH form for loopback/mic sources.
+/// Right-hand audio suffix: play state, mode indicators, clocks — or the
+/// t-viz PASSTHROUGH form for loopback/mic sources. Progress bar is t-viz
+/// only; GUI shows track time.
 pub fn build_audio_suffix(
     playing: bool,
     shuffle: bool,
@@ -224,7 +191,6 @@ pub fn build_audio_suffix(
     elapsed: f64,
     total: Option<f64>,
     passthrough: bool,
-    glyphs: &BarGlyphs,
 ) -> String {
     let play = play_indicator(playing);
     if passthrough {
@@ -233,18 +199,12 @@ pub fn build_audio_suffix(
     let inds = audio_indicators(shuffle, repeat_mode);
     match total {
         Some(total) => {
-            let progress = if total > 0.0 {
-                (elapsed / total).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
             format!(
-                " {}{}  {} / {}  {}",
+                " {}{}  {} / {}",
                 play,
                 inds,
                 format_duration(Some(elapsed)),
                 format_duration(Some(total)),
-                progress_bar_with(glyphs.fill, glyphs.empty, progress)
             )
         }
         None => format!(
@@ -287,11 +247,6 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
     if disp_w <= 1.0 || disp_h <= 1.0 {
         return;
     }
-
-    // Scope the merged system font to the strip; it must be pushed before
-    // Begin so frame-height metrics match the rendered text.
-    let bar_font = BAR_FONT.with(|cell| *cell.borrow());
-    let font_token = bar_font.map(|f| ui.push_font_with_size(Some(f), ui.current_font_size()));
 
     let margin = 8.0;
     let inner_h = ui.frame_height_with_spacing();
@@ -381,7 +336,6 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
                 status.elapsed,
                 status.duration,
                 passthrough,
-                &glyphs,
             );
             if status.source == Source::File && !passthrough {
                 suffix.push_str(&codec_suffix(
@@ -425,9 +379,6 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
             put(ui, prefix_end, &shown, WHITE);
             put(ui, suffix_x, &suffix, WHITE);
         });
-
-    // Release the font scope only after the window is fully submitted.
-    drop(font_token);
 }
 
 /// Take the first `max` characters without allocating a scrolled copy.
@@ -527,74 +478,33 @@ mod tests {
     }
 
     #[test]
-    fn durations_and_progress_bar() {
+    fn durations() {
         assert_eq!(format_duration(Some(0.0)), "00:00");
         assert_eq!(format_duration(Some(83.0)), "01:23");
         // Minutes are not capped at 60 (t-viz format_duration parity).
         assert_eq!(format_duration(Some(3725.0)), "62:05");
         assert_eq!(format_duration(None), "--:--");
-
-        assert_eq!(progress_bar_with("█", "░", 0.0), "░░░░░░░░░░");
-        assert_eq!(progress_bar_with("█", "░", 0.5), "█████░░░░░");
-        assert_eq!(progress_bar_with("█", "░", 0.96), "██████████");
-        assert_eq!(progress_bar_with("█", "░", -1.0), "░░░░░░░░░░");
-        assert_eq!(progress_bar_with("█", "░", 2.0), "██████████");
     }
 
     #[test]
     fn audio_suffix_file_variants() {
-        let g = BarGlyphs {
-            separator: "│",
-            fill: "█",
-            empty: "░",
-        };
-        // Playing, no modes, start of track: exact t-viz composition.
-        let s = build_audio_suffix(true, false, 0, 0.0, Some(600.0), false, &g);
-        assert_eq!(
-            s,
-            format!(
-                " [>]  00:00 / 10:00  {}",
-                progress_bar_with(g.fill, g.empty, 0.0)
-            )
-        );
+        // Playing, no modes, start of track: track time without progress bar.
+        let s = build_audio_suffix(true, false, 0, 0.0, Some(600.0), false);
+        assert_eq!(s, " [>]  00:00 / 10:00");
 
-        let s = build_audio_suffix(true, true, 2, 30.0, Some(60.0), false, &g);
-        assert_eq!(
-            s,
-            format!(
-                " [>] S (1)  00:30 / 01:00  {}",
-                progress_bar_with(g.fill, g.empty, 0.5)
-            )
-        );
+        let s = build_audio_suffix(true, true, 2, 30.0, Some(60.0), false);
+        assert_eq!(s, " [>] S (1)  00:30 / 01:00");
 
-        let s = build_audio_suffix(false, false, 0, 12.0, None, false, &g);
+        let s = build_audio_suffix(false, false, 0, 12.0, None, false);
         assert_eq!(s, " [||]  00:12 / --:--");
     }
 
     #[test]
     fn audio_suffix_passthrough() {
-        let g = BarGlyphs {
-            separator: "│",
-            fill: "█",
-            empty: "░",
-        };
         assert_eq!(
-            build_audio_suffix(true, true, 1, 9.0, Some(9.0), true, &g),
+            build_audio_suffix(true, true, 1, 9.0, Some(9.0), true),
             " [>]  PASSTHROUGH"
         );
-    }
-
-    #[test]
-    fn ascii_glyph_fallback_bar() {
-        // Missing block glyphs degrade to ASCII stand-ins.
-        let g = BarGlyphs {
-            separator: "|",
-            fill: "#",
-            empty: "·",
-        };
-        assert_eq!(progress_bar_with(g.fill, g.empty, 0.5), "#####·····");
-        let s = build_audio_suffix(true, false, 0, 0.0, Some(10.0), false, &g);
-        assert_eq!(s, " [>]  00:00 / 00:10  ··········");
     }
 
     #[test]

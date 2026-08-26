@@ -326,8 +326,6 @@ fn main() -> Result<()> {
 
     logger::info("g-viz starting");
     let mut app = Application::new(stage_factory, draw_ui)?;
-    // Scope the merged system font (block glyphs) to the info bar.
-    info_bar::install_bar_font(app.bar_font());
     app.set_on_file_drop(on_drop);
 
     // Keyboard shortcuts (t-viz keymap parity) drive the same command
