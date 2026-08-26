@@ -124,6 +124,7 @@ pub fn recreate_bind_groups_milkdrop(
     isf_uniform_buffer: Option<&wgpu::Buffer>,
     milkdrop_uniform_buffer: Option<&wgpu::Buffer>,
     hue_buffer: Option<&wgpu::Buffer>,
+    geom_consts_buffer: Option<&wgpu::Buffer>,
     sampler: &wgpu::Sampler,
     dummy_texture: &Option<wgpu::Texture>,
     blur_textures: &[Option<(wgpu::Texture, wgpu::TextureView)>],
@@ -172,6 +173,12 @@ pub fn recreate_bind_groups_milkdrop(
         warp_entries.push(wgpu::BindGroupEntry {
             binding: BINDING_HUE,
             resource: hue_buf.as_entire_binding(),
+        });
+    }
+    if let Some(consts_buf) = geom_consts_buffer {
+        warp_entries.push(wgpu::BindGroupEntry {
+            binding: crate::renderer::bindings::BINDING_GEOM_CONSTS,
+            resource: consts_buf.as_entire_binding(),
         });
     }
 
@@ -257,6 +264,12 @@ pub fn recreate_bind_groups_milkdrop(
         comp_entries.push(wgpu::BindGroupEntry {
             binding: BINDING_HUE,
             resource: hue_buf.as_entire_binding(),
+        });
+    }
+    if let Some(consts_buf) = geom_consts_buffer {
+        comp_entries.push(wgpu::BindGroupEntry {
+            binding: crate::renderer::bindings::BINDING_GEOM_CONSTS,
+            resource: consts_buf.as_entire_binding(),
         });
     }
 

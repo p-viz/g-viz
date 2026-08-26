@@ -115,6 +115,10 @@ pub struct MilkDropEffect {
     has_custom_warp: bool,
     render_graph: RenderGraph,
     bind_groups_dirty: bool,
+    /// Geometry consts buffer (binding 31, 1600 floats) — shared with
+    /// compute passes at offset 256 for the warp field. Also bound to
+    /// fragment warp for D-02(A) mesh-equivalent sampling.
+    geom_consts_buffer: Option<wgpu::Buffer>,
     /// Name of the texture-pack texture this preset references (e.g. "lichen",
     /// "cells"). Detected from the preset's warp/comp source at init time.
     /// `None` means the preset doesn't reference any texpack texture.
@@ -135,6 +139,12 @@ pub struct MilkDropEffect {
     per_frame_compute_wgsl: Option<String>,
     per_frame_compute_pipeline: Option<wgpu::ComputePipeline>,
     per_frame_bind_group: Option<wgpu::BindGroup>,
+    /// Initial contents of the module's persistent user-state buffer
+    /// (binding 34). Empty when the preset keeps no cross-frame user vars.
+    per_frame_state_init: Vec<f32>,
+    /// True when the composed per-frame module fills the warp displacement
+    /// field (binding 35 alias) — i.e. the preset has a per_vertex program.
+    per_frame_writes_warp_field: bool,
     /// P3 geometry compute module + required state slots (shape region
     /// followed by wave region when waves are emitted).
     geometry_compute_wgsl: Option<(String, u32)>,
@@ -150,6 +160,11 @@ pub struct MilkDropEffect {
     geometry_pipeline: Option<wgpu::ComputePipeline>,
     geometry_bind_group: Option<wgpu::BindGroup>,
     geometry_buffers: Option<GeometryComputeBuffers>,
+    /// Preset-timeline state for the `progress`/`frame` uniform fields:
+    /// start time is captured on the first update(), duration mirrors
+    /// MilkDrop2's preset-length ramp (default: t-viz's 15 s interval).
+    preset_start_time: Option<f32>,
+    preset_duration_secs: f32,
     /// Device handle (cheap Arc clone) so update() can encode the P1 compute pass.
     device: Option<wgpu::Device>,
 }
@@ -379,7 +394,7 @@ impl MilkDropEffect {
     /// match `render_geometry_contract_wgsl`'s doc comment exactly.
     fn write_geometry_consts(
         &self,
-        consts: &mut [f32; 64],
+        consts: &mut [f32],
         w: f64,
         h: f64,
         features: &AudioFeatures,
@@ -529,12 +544,15 @@ impl MilkDropEffect {
             has_custom_warp,
             render_graph: RenderGraph::new(),
             bind_groups_dirty: true,
+            geom_consts_buffer: None,
             texpack_texture_name: None,
             texpack_texture_view: None,
             texture_registry: crate::vis::texture_registry::TextureRegistry::new(),
             per_frame_compute_wgsl: None,
             per_frame_compute_pipeline: None,
             per_frame_bind_group: None,
+            per_frame_state_init: Vec::new(),
+            per_frame_writes_warp_field: false,
             geometry_compute_wgsl: None,
             geometry_structure_static: true,
             geometry_custom_covered: true,
@@ -543,14 +561,28 @@ impl MilkDropEffect {
             geometry_pipeline: None,
             geometry_bind_group: None,
             geometry_buffers: None,
+            preset_start_time: None,
+            preset_duration_secs: 15.0,
             device: None,
         }
+    }
+
+    /// Override the preset duration used for the `progress` uniform ramp.
+    /// Defaults to t-viz's standard 15 s auto-advance interval.
+    pub fn set_preset_duration(&mut self, secs: f32) {
+        self.preset_duration_secs = secs.max(0.001);
     }
 
     /// Attach the P1 per-frame compute module (generated at load time).
     /// Call before `init()`.
     pub fn set_per_frame_compute_wgsl(&mut self, wgsl: Option<String>) {
         self.per_frame_compute_wgsl = wgsl;
+    }
+
+    /// Attach the per-frame module's persistent user-state initial contents
+    /// (binding 34). Call before `init()` alongside the compute WGSL.
+    pub fn set_per_frame_state_init(&mut self, state: Vec<f32>) {
+        self.per_frame_state_init = state;
     }
 
     /// Attach the P3 geometry compute module (generated at load time).
@@ -624,6 +656,10 @@ impl MilkDropEffect {
 
     pub fn hue_buffer(&self) -> Option<&wgpu::Buffer> {
         self.hue_buffer.as_ref()
+    }
+
+    pub fn geom_consts_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.geom_consts_buffer.as_ref()
     }
 
     pub fn dummy_texture(&self) -> &Option<wgpu::Texture> {
@@ -1094,6 +1130,24 @@ impl VisualEffect for MilkDropEffect {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Geometry consts buffer — shared with the per-frame module, which
+        // aliases its tail as the warp displacement field (binding 35,
+        // offset 256 bytes = float 64; layout: [49]=field_valid flag,
+        // [64..1600) = 32x24x2 displacements).
+        // Also bound to the fragment warp pipeline at binding 31 for D-02(A)
+        // mesh-equivalent sampling.
+        let consts_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("{} Geom Consts", self.name)),
+            size: 1600 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.geom_consts_buffer = Some(consts_buf.clone());
+        let consts_writes_warp_field = self
+            .per_frame_compute_wgsl
+            .as_ref()
+            .is_some_and(|w| w.contains("@binding(35)"));
+        self.per_frame_writes_warp_field = consts_writes_warp_field;
 
         if Self::gpu_per_frame_enabled()
             && let (Some(wgsl), Some(ubo), Some(q_buf)) = (
@@ -1102,50 +1156,123 @@ impl VisualEffect for MilkDropEffect {
                 self.milkdrop_uniform_buffer.as_ref(),
             )
         {
+            // Persistent user-state buffer (binding 34): present only when
+            // the composed module declares it, initialized from the baked
+            // default/preset values derived at load time.
+            let state_buf = if !self.per_frame_state_init.is_empty() {
+                use wgpu::util::DeviceExt;
+                Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("{} Per-Frame State", self.name)),
+                    contents: bytemuck::cast_slice(&self.per_frame_state_init),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                }))
+            } else {
+                None
+            };
+
+            let mut bgl_entries = vec![
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 25,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 27,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 28,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ];
+            let mut bg_entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 25,
+                    resource: q_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 27,
+                    resource: mb_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 28,
+                    resource: gm_buf.as_entire_binding(),
+                },
+            ];
+            if let Some(ref buf) = state_buf {
+                let storage = || wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                };
+                bgl_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 34,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: storage(),
+                    count: None,
+                });
+                bg_entries.push(wgpu::BindGroupEntry {
+                    binding: 34,
+                    resource: buf.as_entire_binding(),
+                });
+            }
+            // Warp displacement field alias (binding 35): the SAME geometry
+            // consts buffer, bound at byte offset 256 (= float offset 64) so
+            // emitted `warp_field[...]` indices start at zero.
+            if consts_writes_warp_field {
+                bgl_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 35,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                });
+                bg_entries.push(wgpu::BindGroupEntry {
+                    binding: 35,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &consts_buf,
+                        offset: 256,
+                        size: None,
+                    }),
+                });
+            }
             let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(&format!("{} Per-Frame Compute BGL", self.name)),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 25,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 27,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 28,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
+                entries: &bgl_entries,
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(&format!("{} Per-Frame Compute", self.name)),
@@ -1174,24 +1301,7 @@ impl VisualEffect for MilkDropEffect {
                 Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(&format!("{} Per-Frame Compute BG", self.name)),
                     layout: &bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: ubo.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 25,
-                            resource: q_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 27,
-                            resource: mb_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 28,
-                            resource: gm_buf.as_entire_binding(),
-                        },
-                    ],
+                    entries: &bg_entries,
                 }));
             self.per_frame_compute_pipeline = Some(pipeline);
             tracing::info!("preset '{}': GPU per-frame compute active", self.name);
@@ -1227,12 +1337,8 @@ impl VisualEffect for MilkDropEffect {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let consts_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("{} Geom Consts", self.name)),
-                size: 64 * 4,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            // consts_buf was created above (shared with the per-frame
+            // module's binding-35 alias).
             let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{} Shape State", self.name)),
                 size: (state_slots.max(1) as u64 * 4).max(4),
@@ -1642,6 +1748,7 @@ impl VisualEffect for MilkDropEffect {
             None,
             self.milkdrop_uniform_buffer.as_ref(),
             self.hue_buffer.as_ref(),
+            self.geom_consts_buffer.as_ref(),
             self.sampler.as_ref().expect("sampler set in init()"),
             &self.dummy_texture,
             &self.blur_textures,
@@ -1900,6 +2007,31 @@ impl VisualEffect for MilkDropEffect {
             queue.write_buffer(hue_buf, 0, bytemuck::cast_slice(&hue));
         }
 
+        // Build this frame's uniforms BEFORE the CPU engine runs so it can
+        // be seeded from the same rand_frame words the GPU modules will
+        // dispatch with: the shared PCG (`nseel2::PcgRand`) then produces
+        // bit-identical sequences on both paths.
+        self.uniforms
+            .update_with_milkdrop(features, time, dt, resolution, true);
+
+        // Timeline (contract amendment): `frame` counts frames since the
+        // preset started — the uniforms field doubles as the counter,
+        // starting at 1 on the first update exactly like the CPU engine's.
+        // `progress` ramps 0..1 over the preset duration, clamped.
+        if self.preset_start_time.is_none() {
+            self.preset_start_time = Some(time);
+        }
+        let elapsed = (time - self.preset_start_time.unwrap_or(time)).max(0.0);
+        self.uniforms.progress = (elapsed / self.preset_duration_secs).clamp(0.0, 1.0);
+        self.uniforms.frame = self.uniforms.frame.wrapping_add(1);
+
+        let rand_frame_seed = ((self.uniforms.rand_frame[0].to_bits() as u64) << 32)
+            | self.uniforms.rand_frame[1].to_bits() as u64;
+        // Mirror the per-frame module's per-dispatch seeding, and feed the
+        // engine the same progress value the modules read from uniforms.
+        self.math_engine.reseed_rand(rand_frame_seed);
+        self.math_engine.set_progress(self.uniforms.progress);
+
         self.math_engine
             .run_per_frame(&EngineAudio::from(features), time, dt, resolution);
 
@@ -2093,6 +2225,7 @@ impl VisualEffect for MilkDropEffect {
         }
 
         let mut geom_verts = Vec::new();
+        let mut engine_warp_field: Vec<f32> = Vec::new();
         self.geom_draw_calls.clear();
         self.geom_draw_sources.clear();
         let engine_audio = EngineAudio::from(features);
@@ -2194,12 +2327,20 @@ impl VisualEffect for MilkDropEffect {
         }
 
         if !flipped {
+            // Mirror the geometry module's per-dispatch seeding so custom
+            // wave/shape programs draw the same random values the GPU
+            // kernel overwrites into these ranges.
+            self.math_engine.reseed_rand(rand_frame_seed);
             self.math_engine.evaluate_custom_geometry_with_sources(
                 &engine_audio,
                 &mut geom_verts,
                 &mut self.geom_draw_calls,
                 &mut self.geom_draw_sources,
             );
+            // CPU-built displacement field (present when the preset has a
+            // per_vertex program): uploaded into the consts tail so the GPU
+            // motion-vector kernel bilinearly samples the SAME field.
+            engine_warp_field = self.math_engine.take_warp_field();
 
             if !geom_verts.is_empty() {
                 if geom_verts.len() > 65536 {
@@ -2225,8 +2366,9 @@ impl VisualEffect for MilkDropEffect {
         self.milkdrop_warp_vertex_count
             .store(self.mesh_vertex_count, std::sync::atomic::Ordering::Relaxed);
 
-        self.uniforms
-            .update_with_milkdrop(features, time, dt, resolution, true);
+        // Uniforms were updated at the top of update() (before engine
+        // evaluation) so the CPU RNG could be seeded from rand_frame; only
+        // the upload remains here.
         queue.write_buffer(
             self.uniform_buffer
                 .as_ref()
@@ -2296,8 +2438,21 @@ impl VisualEffect for MilkDropEffect {
 
                 let w = resolution.0.max(1) as f64;
                 let h = resolution.1.max(1) as f64;
-                let mut consts = [0.0f32; 64];
-                self.write_geometry_consts(&mut consts, w, h, features);
+                let mut consts = [0.0f32; 1600];
+                self.write_geometry_consts(&mut consts[..64], w, h, features);
+                // Warp displacement field: dual mode uploads the CPU-built
+                // field; flip mode keeps the per-frame module's GPU-computed
+                // field (validity flag set, region NOT overwritten). Without
+                // a per_vertex program the flag stays 0 and the kernel falls
+                // back to the pointwise analytic flow.
+                if !engine_warp_field.is_empty() {
+                    consts[49] = 1.0;
+                    consts[64..64 + engine_warp_field.len()]
+                        .copy_from_slice(&engine_warp_field);
+                    queue.write_buffer(&gbufs.consts, 256, bytemuck::cast_slice(&engine_warp_field));
+                } else if flipped && self.per_frame_writes_warp_field {
+                    consts[49] = 1.0;
+                }
                 queue.write_buffer(&gbufs.consts, 0, bytemuck::cast_slice(&consts));
 
                 {
@@ -2425,6 +2580,12 @@ impl VisualEffect for MilkDropEffect {
                 entries.push(wgpu::BindGroupEntry {
                     binding: 26,
                     resource: hue_buf.as_entire_binding(),
+                });
+            }
+            if let Some(ref consts_buf) = self.geom_consts_buffer {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 31,
+                    resource: consts_buf.as_entire_binding(),
                 });
             }
 
@@ -2705,3 +2866,5 @@ mod tests {
         assert!(blur[2].is_none());
     }
 }
+
+

@@ -195,6 +195,19 @@ pub fn create_base_layout_entries(
     });
 
     if has_milkdrop {
+        // Geometry consts buffer (binding 31, 1600 floats) — shared with
+        // the per-frame warp-field alias at 35; readable by fragment warp
+        // for D-02(A) mesh-equivalent sampling.
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: crate::renderer::bindings::BINDING_GEOM_CONSTS,
+            visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: BINDING_MILKDROP_Q,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -383,7 +396,7 @@ pub fn recreate_shadertoy_bind_groups(
                     match classes[n] {
                         ChannelClass::Cubemap => &dummy_cube,
                         ChannelClass::Volume => &dummy_volume,
-                        _ => dummy_d2,
+                        _ => &dummy_d2,
                     }
                 };
                 let mut entries = vec![
@@ -890,6 +903,13 @@ pub fn recreate_milkdrop_bind_groups(
                 entries.push(wgpu::BindGroupEntry {
                     binding: 26,
                     resource: hue_buf.as_entire_binding(),
+                });
+            }
+
+            if let Some(consts_buf) = effect.geom_consts_buffer() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 31,
+                    resource: consts_buf.as_entire_binding(),
                 });
             }
 

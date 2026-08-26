@@ -82,6 +82,10 @@ pub struct ShaderSource {
     pub cached_per_pixel_wgsl: Option<String>,
     /// P1 per-frame compute module (flag-gated; see RENDER-CONTRACT 2.1).
     pub cached_per_frame_wgsl: Option<String>,
+    /// Initial contents of the module's persistent user-state buffer
+    /// (binding 34, baked default/preset values). Empty when the preset
+    /// keeps no cross-frame user variables.
+    pub cached_per_frame_state: Vec<f32>,
     /// P3 geometry compute module + required state slots (shape region
     /// followed by wave region when waves are emitted). `structure_static`
     /// is false when any program assigns a structure-bearing parameter,

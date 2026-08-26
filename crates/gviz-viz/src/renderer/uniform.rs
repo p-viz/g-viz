@@ -63,8 +63,13 @@ pub struct ShaderUniforms {
     pub i_date_month: f32,
     pub i_date_day: f32,
     pub i_date_seconds: f32,
+    // Contract amendment (timeline): preset progress 0..1 + frames since
+    // preset start. Formerly part of the implicit padding; total struct
+    // size and every frozen offset are unchanged (92..96 stays padding).
+    pub progress: f32,
+    pub frame: u32,
     // std140: vec4[10] requires 16-byte alignment → offset 96
-    pub _ichan_pad: [u8; 12],
+    pub _ichan_pad: [u8; 4],
     pub i_channel_resolution: [[f32; 4]; 10],
     pub i_mouse: [f32; 4],
     pub i_mouse_button: u32,
@@ -124,7 +129,7 @@ impl ShaderUniforms {
         self.i_date_month = features.i_date[1];
         self.i_date_day = features.i_date[2];
         self.i_date_seconds = features.i_date[3];
-        self._ichan_pad = [0u8; 12];
+        self._ichan_pad = [0u8; 4];
         // Audio texture is 512×2 (from Phase 21)
         self.i_channel_resolution[0] = [512.0, 2.0, 0.0, 0.0];
         for n in 1..10 {
