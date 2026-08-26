@@ -137,5 +137,6 @@ origin).
 - Live-tuned values (sensitivity, interval, transition speed) live in
   `StageSettings` and are re-read every frame in `sync_settings` — never
   snapshot them into construction-time config.
-- Native dialogs use `rfd` on the main thread; rendering pauses while a
-  modal is open (cpal audio continues).
+- Native dialogs use `rfd` dispatched on background worker threads;
+  rendering and UI event polling continue uninterrupted without freezing or
+  triggering OS non-responsive popups.
