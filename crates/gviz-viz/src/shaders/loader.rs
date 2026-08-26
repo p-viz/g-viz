@@ -162,7 +162,7 @@ fn read_shader_source_from_zip(zip_path: &Path) -> Result<ShaderSource, String> 
         cached_comp_wgsl: None,
         cached_per_pixel_wgsl: None,
         cached_per_frame_wgsl: None,
-            cached_per_frame_state: Vec::new(),
+        cached_per_frame_state: Vec::new(),
         cached_geometry_wgsl: None,
         cached_geometry_state_slots: 0,
         cached_geometry_structure_static: true,
@@ -413,7 +413,7 @@ pub fn read_shader_source(path: &Path) -> Result<ShaderSource, String> {
         cached_comp_wgsl: None,
         cached_per_pixel_wgsl: None,
         cached_per_frame_wgsl: None,
-            cached_per_frame_state: Vec::new(),
+        cached_per_frame_state: Vec::new(),
         cached_geometry_wgsl: None,
         cached_geometry_state_slots: 0,
         cached_geometry_structure_static: true,
@@ -467,10 +467,7 @@ fn generate_milkdrop_compute_modules(
                 // where the live upload handles the gating.
                 let mut structure_static = info.structure_static;
                 if !preset.per_frame_eqs.is_empty()
-                    && l_viz::program_assigns_any(
-                        &preset.per_frame_eqs.join("\n"),
-                        &["fshader"],
-                    )
+                    && l_viz::program_assigns_any(&preset.per_frame_eqs.join("\n"), &["fshader"])
                 {
                     structure_static = false;
                 }
@@ -639,20 +636,21 @@ pub fn load_shader_as_effect(
                 }
 
                 // P1: per-frame equations as a contract compute module
-                // (RENDER-CONTRACT 2.1). Dispatch is flag-gated at runtime
-                // (T_VIZ_GPU_PER_FRAME=1); the CPU engine remains the
-                // geometry/wave/shape authority either way. Generated before
-                // `params` moves into the MathEngine.
+                // (RENDER-CONTRACT 2.1). Dispatch is the default path (post
+                // 2026-08-27, `T_VIZ_GPU_PER_FRAME=0` forces legacy CPU
+                // fallback); the CPU engine is retained only for
+                // structure-mutating fallback and parity reference. Generated
+                // before `params` moves into the MathEngine.
                 // P1/P3 compute modules (per-frame+vertex dispatch, geometry
                 // kernel). Generated before `params` moves into the
-                // MathEngine; dispatch is flag-gated at runtime
-                // (T_VIZ_GPU_PER_FRAME=1) with the CPU engine remaining the
-                // geometry/wave/shape authority either way (RENDER-CONTRACT
+                // MathEngine; dispatch is the default path (post 2026-08-27,
+                // `T_VIZ_GPU_PER_FRAME=0` forces CPU fallback) with the CPU
+                // engine remaining only for structure-mutating fallback
+                // (RENDER-CONTRACT
                 // 2.1). The per-frame module bakes the per_frame_init Q
                 // reset values via `_with_init`.
                 {
-                    let (pf_module, geo_wgsl) =
-                        generate_milkdrop_compute_modules(&preset, &params);
+                    let (pf_module, geo_wgsl) = generate_milkdrop_compute_modules(&preset, &params);
                     if let Some((w, state)) = &pf_module {
                         shader_source.cached_per_frame_wgsl = Some(w.clone());
                         shader_source.cached_per_frame_state = state.clone();

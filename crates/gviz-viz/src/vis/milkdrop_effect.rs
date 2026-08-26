@@ -134,8 +134,9 @@ pub struct MilkDropEffect {
     texture_registry: crate::vis::texture_registry::TextureRegistry,
     /// P1 per-frame compute module (RENDER-CONTRACT 2.1). `Some` when the
     /// preset has per-frame equations and codegen succeeded. Dispatch is
-    /// gated by `T_VIZ_GPU_PER_FRAME`; the CPU engine remains authoritative
-    /// for geometry/waves/shapes either way.
+    /// the default path (post 2026-08-27); the CPU engine is retained only
+    /// as a fallback for structure-mutating presets and as a parity
+    /// reference in tests.
     per_frame_compute_wgsl: Option<String>,
     per_frame_compute_pipeline: Option<wgpu::ComputePipeline>,
     per_frame_bind_group: Option<wgpu::BindGroup>,
@@ -392,13 +393,7 @@ impl MilkDropEffect {
 
     /// Fills the geometry consts buffer (@31) post-per-frame. Layout must
     /// match `render_geometry_contract_wgsl`'s doc comment exactly.
-    fn write_geometry_consts(
-        &self,
-        consts: &mut [f32],
-        w: f64,
-        h: f64,
-        features: &AudioFeatures,
-    ) {
+    fn write_geometry_consts(&self, consts: &mut [f32], w: f64, h: f64, features: &AudioFeatures) {
         let get = |name: &str, default: f64| self.math_engine.get_param_float(name, default) as f32;
         consts[0] = if w > 0.0 && h > 0.0 {
             (h / w).min(1.0) as f32
@@ -601,13 +596,15 @@ impl MilkDropEffect {
         self.geometry_custom_covered = custom_covered;
     }
 
-    /// Whether the experimental GPU per-frame path is enabled
-    /// (`T_VIZ_GPU_PER_FRAME=1` / true / on). Re-read per preset so tests can
-    /// toggle it within one process.
+    /// GPU per-frame / geometry compute is now the default path (post
+    /// 2026-08-27). The `T_VIZ_GPU_PER_FRAME` env var is retained only as
+    /// an opt-out for tests/diagnostics: `0`/`false`/`off` forces the
+    /// legacy CPU fallback, any other value or unset enables GPU.
     fn gpu_per_frame_enabled() -> bool {
-        std::env::var("T_VIZ_GPU_PER_FRAME").is_ok_and(|v| {
-            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
-        })
+        !matches!(
+            std::env::var("T_VIZ_GPU_PER_FRAME"),
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+        )
     }
 
     /// Introspection (tests/diagnostics): whether the P3 geometry compute
@@ -632,8 +629,9 @@ impl MilkDropEffect {
             .map(|(wgsl, ..)| wgsl.as_str())
     }
     /// Whether the P1 per-frame compute pipeline was created for this
-    /// effect (requires per-frame equations + `T_VIZ_GPU_PER_FRAME` enabled
-    /// at init time). Introspection for tests and hosts.
+    /// effect (requires per-frame equations; always enabled post 2026-08-27,
+    /// `T_VIZ_GPU_PER_FRAME=0` forces legacy CPU fallback). Introspection
+    /// for tests and hosts.
     pub fn per_frame_compute_active(&self) -> bool {
         self.per_frame_compute_pipeline.is_some()
     }
@@ -1161,11 +1159,13 @@ impl VisualEffect for MilkDropEffect {
             // default/preset values derived at load time.
             let state_buf = if !self.per_frame_state_init.is_empty() {
                 use wgpu::util::DeviceExt;
-                Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(&format!("{} Per-Frame State", self.name)),
-                    contents: bytemuck::cast_slice(&self.per_frame_state_init),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                }))
+                Some(
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(&format!("{} Per-Frame State", self.name)),
+                        contents: bytemuck::cast_slice(&self.per_frame_state_init),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    }),
+                )
             } else {
                 None
             };
@@ -1520,9 +1520,9 @@ impl VisualEffect for MilkDropEffect {
         }
 
         // The warp mesh is a STATIC fullscreen quad (D-02): upload the real
-        // vertices once here. Under T_VIZ_GPU_PER_FRAME the per-vertex
-        // equations run inside the per-frame dispatch (center-vertex
-        // semantics), so update() never needs to re-upload or re-evaluate.
+        // vertices once here. Per-vertex equations run inside the per-frame
+        // dispatch (center-vertex semantics, default post 2026-08-27), so
+        // update() never needs to re-upload or re-evaluate.
         let static_mesh = [
             WarpVertex {
                 position: [-1.0, 1.0],
@@ -2447,9 +2447,12 @@ impl VisualEffect for MilkDropEffect {
                 // back to the pointwise analytic flow.
                 if !engine_warp_field.is_empty() {
                     consts[49] = 1.0;
-                    consts[64..64 + engine_warp_field.len()]
-                        .copy_from_slice(&engine_warp_field);
-                    queue.write_buffer(&gbufs.consts, 256, bytemuck::cast_slice(&engine_warp_field));
+                    consts[64..64 + engine_warp_field.len()].copy_from_slice(&engine_warp_field);
+                    queue.write_buffer(
+                        &gbufs.consts,
+                        256,
+                        bytemuck::cast_slice(&engine_warp_field),
+                    );
                 } else if flipped && self.per_frame_writes_warp_field {
                     consts[49] = 1.0;
                 }
@@ -2866,5 +2869,3 @@ mod tests {
         assert!(blur[2].is_none());
     }
 }
-
-
