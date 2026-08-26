@@ -418,6 +418,80 @@ pub fn read_shader_source(path: &Path) -> Result<ShaderSource, String> {
     })
 }
 
+/// Composes the P1 per-frame(+vertex) and P3 geometry compute modules for a
+/// parsed MilkDrop preset. Shared by fresh loads and cached-WGSL reloads so
+/// registry/prefetch reuse keeps both compute pipelines.
+///
+/// The per-frame module is composed via
+/// `render_milkdrop_per_frame_wgsl_with_init`: the init program runs once
+/// here and its q1..q32 results are baked as the module's every-frame reset
+/// values (MilkDrop2 Q semantics — see RENDER-CONTRACT 2.1).
+// g-viz divergence (upstream-worthy): t-viz carries a `type_complexity`
+// warning on the return tuple; our gate is clippy-zero.
+#[allow(clippy::type_complexity)]
+fn generate_milkdrop_compute_modules(
+    preset: &super::milkdrop::MilkDropPreset,
+    params: &std::collections::HashMap<String, f32>,
+) -> (Option<String>, Option<(String, u32, bool, bool)>) {
+    // P3: geometry compute module for custom shapes + custom waves. Wave
+    // audio (binding 33) is uploaded per frame from the FFT snapshot when
+    // the module is active.
+    let mut geometry = None;
+    {
+        let mut shape_programs: [Option<String>; 4] = [None, None, None, None];
+        for (i, eqs) in preset.custom_shape_per_frame_eqs.iter().enumerate() {
+            if !eqs.is_empty() {
+                shape_programs[i] = Some(eqs.join("\n"));
+            }
+        }
+        let mut wave_programs: [Option<l_viz::WavePrograms>; 4] = Default::default();
+        for (i, slot) in wave_programs.iter_mut().enumerate() {
+            let pf = preset.custom_wave_per_frame_eqs[i].join("\n");
+            let pp = preset.custom_wave_per_point_eqs[i].join("\n");
+            if !pf.is_empty() || !pp.is_empty() {
+                *slot = Some(l_viz::WavePrograms {
+                    per_frame: pf,
+                    per_point: pp,
+                });
+            }
+        }
+        match l_viz::render_milkdrop_geometry_wgsl(&shape_programs, &wave_programs, params) {
+            Ok(info) if !info.wgsl.is_empty() => {
+                geometry = Some((
+                    info.wgsl,
+                    info.state_slots,
+                    info.structure_static,
+                    info.custom_generators_covered,
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("geometry compute WGSL emission failed: {e}"),
+        }
+    }
+
+    // P1: per-frame equations (+ folded per-vertex block) as one dispatch.
+    let mut per_frame = None;
+    if !preset.per_frame_eqs.is_empty() {
+        let per_vertex_src = if preset.per_vertex_eqs.is_empty() {
+            None
+        } else {
+            Some(preset.per_vertex_eqs.join("\n"))
+        };
+        match l_viz::render_milkdrop_per_frame_wgsl_with_init(
+            &preset.per_frame_eqs.join("\n"),
+            Some(preset.per_frame_init_eqs.join("\n")).as_deref(),
+            params,
+            per_vertex_src.as_deref(),
+        ) {
+            Ok(w) if !w.is_empty() => per_frame = Some(w),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("per-frame compute WGSL emission failed: {e}"),
+        }
+    }
+
+    (per_frame, geometry)
+}
+
 /// Load a shader as a DynamicEffect, handling all format variants.
 ///
 /// Returns `Ok(DynamicEffect)` if the shader compiled successfully,
@@ -455,6 +529,23 @@ pub fn load_shader_as_effect(
             let mut params = preset.params.clone();
             for (k, v) in &preset.q_vars {
                 params.insert(k.clone(), *v);
+            }
+
+            // Regenerate the compute modules here too: the registry /
+            // prefetch / hot-reload paths reuse cached WGSL, and dropping
+            // the P1/P3 modules would silently disable the GPU per-frame
+            // + geometry pipelines on reused effects.
+            let (pf_wgsl, geo_wgsl) = generate_milkdrop_compute_modules(&preset, &params);
+            if let Some(w) = &pf_wgsl {
+                shader_source.cached_per_frame_wgsl = Some(w.clone());
+            }
+            per_frame_compute_wgsl = pf_wgsl;
+            if let Some((w, slots, structure_static, custom_covered)) = &geo_wgsl {
+                shader_source.cached_geometry_wgsl = Some(w.clone());
+                shader_source.cached_geometry_state_slots = *slots;
+                shader_source.cached_geometry_structure_static = *structure_static;
+                shader_source.cached_geometry_custom_covered = *custom_covered;
+                geometry_wgsl = Some((w.clone(), *slots));
             }
 
             let engine = super::MathEngine::new(
@@ -531,75 +622,25 @@ pub fn load_shader_as_effect(
                 // (T_VIZ_GPU_PER_FRAME=1); the CPU engine remains the
                 // geometry/wave/shape authority either way. Generated before
                 // `params` moves into the MathEngine.
-                // P3: geometry compute module for custom shapes + custom
-                // waves (same flag). Wave audio (binding 33) is uploaded per
-                // frame from the FFT snapshot when the module is active.
+                // P1/P3 compute modules (per-frame+vertex dispatch, geometry
+                // kernel). Generated before `params` moves into the
+                // MathEngine; dispatch is flag-gated at runtime
+                // (T_VIZ_GPU_PER_FRAME=1) with the CPU engine remaining the
+                // geometry/wave/shape authority either way (RENDER-CONTRACT
+                // 2.1). The per-frame module bakes the per_frame_init Q
+                // reset values via `_with_init`.
                 {
-                    let mut shape_programs: [Option<String>; 4] = [None, None, None, None];
-                    for (i, eqs) in preset.custom_shape_per_frame_eqs.iter().enumerate() {
-                        if !eqs.is_empty() {
-                            shape_programs[i] = Some(eqs.join("\n"));
-                        }
+                    let (pf_wgsl, geo_wgsl) = generate_milkdrop_compute_modules(&preset, &params);
+                    if let Some(w) = &pf_wgsl {
+                        shader_source.cached_per_frame_wgsl = Some(w.clone());
                     }
-                    let mut wave_programs: [Option<l_viz::WavePrograms>; 4] = Default::default();
-                    for (i, slot) in wave_programs.iter_mut().enumerate() {
-                        let pf = preset.custom_wave_per_frame_eqs[i].join("\n");
-                        let pp = preset.custom_wave_per_point_eqs[i].join("\n");
-                        if !pf.is_empty() || !pp.is_empty() {
-                            *slot = Some(l_viz::WavePrograms {
-                                per_frame: pf,
-                                per_point: pp,
-                            });
-                        }
-                    }
-                    match l_viz::render_milkdrop_geometry_wgsl(
-                        &shape_programs,
-                        &wave_programs,
-                        &params,
-                    ) {
-                        Ok(info) if !info.wgsl.is_empty() => {
-                            shader_source.cached_geometry_wgsl = Some(info.wgsl.clone());
-                            shader_source.cached_geometry_state_slots = info.state_slots;
-                            shader_source.cached_geometry_structure_static = info.structure_static;
-                            shader_source.cached_geometry_custom_covered =
-                                info.custom_generators_covered;
-                            geometry_wgsl = Some((info.wgsl, info.state_slots));
-                        }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!(
-                            "geometry compute WGSL emission failed for '{}': {}",
-                            shader_source.name,
-                            e
-                        ),
-                    }
-                }
-
-                if !preset.per_frame_eqs.is_empty() {
-                    // Per-vertex equations fold into the same dispatch
-                    // (center-vertex semantics), letting update() skip the
-                    // CPU engine's generate_warp_mesh entirely under the flag.
-                    let per_vertex_src = if preset.per_vertex_eqs.is_empty() {
-                        None
-                    } else {
-                        Some(preset.per_vertex_eqs.join("\n"))
-                    };
-                    match l_viz::render_milkdrop_per_frame_wgsl(
-                        &preset.per_frame_eqs.join("\n"),
-                        &params,
-                        per_vertex_src.as_deref(),
-                    ) {
-                        Ok(w) if !w.is_empty() => {
-                            shader_source.cached_per_frame_wgsl = Some(w.clone());
-                            per_frame_compute_wgsl = Some(w);
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                "per-frame compute WGSL emission failed for '{}': {}",
-                                shader_source.name,
-                                e
-                            );
-                        }
+                    per_frame_compute_wgsl = pf_wgsl;
+                    if let Some((w, slots, structure_static, custom_covered)) = &geo_wgsl {
+                        shader_source.cached_geometry_wgsl = Some(w.clone());
+                        shader_source.cached_geometry_state_slots = *slots;
+                        shader_source.cached_geometry_structure_static = *structure_static;
+                        shader_source.cached_geometry_custom_covered = *custom_covered;
+                        geometry_wgsl = Some((w.clone(), *slots));
                     }
                 }
 

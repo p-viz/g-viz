@@ -51,6 +51,22 @@ struct BakedWaveDraw {
     samples: u32,
 }
 
+impl BakedWaveDraw {
+    /// Vertices the geometry kernel emits for this wave: dots draw the raw
+    /// points; line waves are Catmull-Rom tessellated to 2n−1 (and nothing
+    /// when a line wave has fewer than 2 samples — CPU parity). Must match
+    /// `wave_exec_N` in the generated WGSL exactly.
+    fn vertex_count(&self) -> u32 {
+        if self.dots {
+            self.samples
+        } else if self.samples >= 2 {
+            2 * self.samples - 1
+        } else {
+            0
+        }
+    }
+}
+
 pub struct MilkDropEffect {
     name: String,
     bind_group_layout: Option<wgpu::BindGroupLayout>,
@@ -264,7 +280,11 @@ impl MilkDropEffect {
             if n as f64 > resw / 3.0 { n / 3 } else { n }
         };
         let raws: Vec<u32> = match mode {
-            0 | 1 => vec![240],
+            // Mode 0 duplicates vertex 0 to close the circle before
+            // smoothing (raw 241 → 481 emitted); every other count is
+            // unchanged.
+            0 => vec![241],
+            1 => vec![240],
             2 | 3 | 5 => vec![480],
             4 => vec![shrink(480)],
             6 | 9 => vec![shrink(240)],
@@ -276,11 +296,14 @@ impl MilkDropEffect {
     }
 
     /// Motion-vector vertex count from live context params (0 = disabled).
+    /// Mirrors `motion_vectors_exec`: counts clamp to 64×48 and the kernel
+    /// emits exactly mx*my pairs (out-of-range vectors collapse to
+    /// zero-length segments), so the plan stays exact.
     fn motion_vector_count(&self) -> u32 {
         let mv_a = self
             .math_engine
             .get_param_float("mv_a", crate::config::get_milkdrop_default("mv_a"));
-        if mv_a <= 0.0 {
+        if mv_a < 0.001 {
             return 0;
         }
         let mx = self
@@ -288,13 +311,13 @@ impl MilkDropEffect {
             .get_param_float("mv_x", crate::config::get_milkdrop_default("mv_x"))
             .max(0.0)
             .trunc()
-            .min(u32::MAX as f64) as u32;
+            .min(64.0) as u32;
         let my = self
             .math_engine
             .get_param_float("mv_y", crate::config::get_milkdrop_default("mv_y"))
             .max(0.0)
             .trunc()
-            .min(u32::MAX as f64) as u32;
+            .min(48.0) as u32;
         if mx == 0 || my == 0 { 0 } else { mx * my * 2 }
     }
 
@@ -442,7 +465,7 @@ impl MilkDropEffect {
             n += per_inst * sh.num_inst as u64;
         }
         for wv in &self.baked_waves {
-            n += u64::from(wv.samples);
+            n += u64::from(wv.vertex_count());
         }
         n += self
             .builtin_wave_draw_counts(resolution)
@@ -1056,17 +1079,18 @@ impl VisualEffect for MilkDropEffect {
         // uniform block @0 and rewrites the Q storage @25; the CPU engine
         // still runs and its values are what this pass starts from.
 
-        // Megabuffer storage (contract extension): 16384 slots each; shared
-        // by the per-frame and geometry compute passes.
+        // Megabuffer storage (contract extension): MEGABUF_SLOTS slots each;
+        // shared by the per-frame and geometry compute passes. Sized from the
+        // same nseel2 constant the CPU engine clamps indices with.
         let mb_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("{} Megabuf", self.name)),
-            size: 16384 * 4,
+            size: (l_viz::milkdrop_engine::nseel2::MEGABUF_SLOTS * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let gm_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("{} Gmegabuf", self.name)),
-            size: 16384 * 4,
+            size: (l_viz::milkdrop_engine::nseel2::MEGABUF_SLOTS * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1323,7 +1347,7 @@ impl VisualEffect for MilkDropEffect {
                         .clamp(1.0, 1024.0) as u32;
                     let border = self
                         .math_engine
-                        .get_param_float(&format!("shapecode_{s}_border_a"), 0.0)
+                        .get_param_float(&format!("shapecode_{s}_border_a"), 0.1)
                         > 0.0;
                     let thick = self
                         .math_engine
@@ -2138,24 +2162,25 @@ impl VisualEffect for MilkDropEffect {
                     (false, true) => "line_additive",
                     (false, false) => "line",
                 };
+                let count = wv.vertex_count();
                 plan.push(4 + wv.slot);
                 plan.push(0);
                 plan.push(cursor);
-                plan.push(wv.samples);
+                plan.push(count);
                 plan[0] += 1;
                 self.geom_draw_calls.push(DynamicDrawCall {
                     pipeline_type: pipeline.to_string(),
                     vertex_offset: cursor,
-                    vertex_count: wv.samples,
+                    vertex_count: count,
                 });
-                if wv.thick && !wv.dots {
+                if wv.thick && !wv.dots && count > 0 {
                     self.geom_draw_calls.push(DynamicDrawCall {
                         pipeline_type: pipeline.to_string(),
                         vertex_offset: cursor,
-                        vertex_count: wv.samples,
+                        vertex_count: count,
                     });
                 }
-                cursor += wv.samples;
+                cursor += count;
             }
             let mut fixed_calls = Vec::new();
             self.append_fixed_generator_geometry(
