@@ -399,6 +399,24 @@ impl EffectRegistry {
         self.presets.iter().position(|p| p.name == name)
     }
 
+    pub fn is_cached(&self, index: usize) -> bool {
+        if self.presets.is_empty() {
+            return false;
+        }
+        let idx = index % self.presets.len();
+        let name = &self.presets[idx].name;
+        self.cache.iter().any(|(n, _)| n == name)
+    }
+
+    pub fn is_in_flight(&self, index: usize) -> bool {
+        if self.presets.is_empty() {
+            return false;
+        }
+        let idx = index % self.presets.len();
+        let name = &self.presets[idx].name;
+        lock_safe(&self.in_flight).contains(name)
+    }
+
     pub fn cache_capacity(&self) -> usize {
         // Bound VRAM: every cached effect owns GPU pipelines, noise/blur/rand/
         // feedback textures and meshes (~10-30 MB each). The naive

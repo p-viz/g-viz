@@ -334,6 +334,15 @@ pub struct VizStage {
     transition: Option<TransitionState>,
     glitch_effect: Option<Box<dyn VisualEffect>>,
     links: StageLinks,
+    pending_transition: Option<PendingTransition>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingTransition {
+    old_effect_index: usize,
+    new_effect_index: usize,
+    duration: f32,
+    mode: u32,
 }
 
 impl VizStage {
@@ -395,7 +404,9 @@ impl VizStage {
         };
 
         let preset_state = PresetState {
-            preset_interval: Duration::from_secs(cfg.preset_interval_secs),
+            preset_interval: Duration::from_secs(gviz_shell::config::clamp_preset_interval(
+                cfg.preset_interval_secs,
+            )),
             ..PresetState::default()
         };
 
@@ -472,6 +483,7 @@ impl VizStage {
             transition: None,
             glitch_effect,
             links,
+            pending_transition: None,
         };
 
         // Warm the first preset and sync the preset-state totals.
@@ -592,8 +604,10 @@ impl VizStage {
         }
         let active = self.registry_owned(|reg| reg.active_index());
         let config = self.render_config();
+        let mut prefetched = Vec::with_capacity(4);
         for delta in [-1i32, 1] {
             let target = (active as i32 + delta).rem_euclid(len as i32) as usize;
+            prefetched.push(target);
             EffectRegistry::trigger_prefetch(
                 Arc::clone(&self.registry),
                 target,
@@ -602,6 +616,96 @@ impl VizStage {
                 Some(Arc::clone(&self.transient)),
             );
         }
+        // Random-aware: sample up to 2 uncached presets uniformly so random
+        // jumps (shuffle) hit a warm cache more often.
+        if len > 6 {
+            let candidates: Vec<usize> = self.registry_owned(|reg| {
+                (0..len)
+                    .filter(|&i| !prefetched.contains(&i) && i != active)
+                    .filter(|&i| !reg.is_cached(i) && !reg.is_in_flight(i))
+                    .collect()
+            });
+            if !candidates.is_empty() {
+                use rand::seq::SliceRandom;
+                let mut rng = rand::thread_rng();
+                let mut shuffled = candidates;
+                shuffled.shuffle(&mut rng);
+                for &idx in shuffled.iter().take(2) {
+                    EffectRegistry::trigger_prefetch(
+                        Arc::clone(&self.registry),
+                        idx,
+                        Arc::clone(&self.device),
+                        config.clone(),
+                        Some(Arc::clone(&self.transient)),
+                    );
+                }
+            }
+        }
+    }
+
+    fn is_effect_cached(&self, index: usize) -> bool {
+        self.registry_owned(|reg| reg.is_cached(index))
+    }
+
+    fn has_pending_transition(&self) -> bool {
+        self.pending_transition.is_some()
+    }
+
+    fn poll_pending_transition(&mut self) -> bool {
+        let Some(pending) = self.pending_transition.clone() else {
+            return false;
+        };
+        if !self.is_effect_cached(pending.new_effect_index) {
+            return false;
+        }
+        self.pending_transition = None;
+        let config = self.render_config();
+        let device = Arc::clone(&self.device);
+        let mut t = TransitionState::begin(
+            &self.device,
+            &config,
+            &self.transition_bgl,
+            &self.sampler,
+            pending.old_effect_index,
+            pending.new_effect_index,
+            pending.duration,
+            pending.mode,
+        );
+        let mut guard = self.registry.lock().expect("registry mutex poisoned");
+        if let Some(reg) = guard.as_mut() {
+            if let Ok(e) = reg.get_or_compile_effect(pending.new_effect_index, &device, &config) {
+                t.new_is_multi_pass = e.is_multi_pass();
+            }
+            if let Ok(e) = reg.get_or_compile_effect(pending.old_effect_index, &device, &config) {
+                t.old_is_multi_pass = e.is_multi_pass();
+            }
+        }
+        drop(guard);
+        self.transition = Some(t);
+        gviz_shell::logger::info(format!(
+            "Deferred transition to {} now ready — crossfading",
+            pending.new_effect_index
+        ));
+        true
+    }
+
+    fn peek_next_preset(&self) -> usize {
+        self.preset_state.peek_next_preset()
+    }
+
+    fn peek_prev_preset(&self) -> usize {
+        self.preset_state.peek_prev_preset()
+    }
+
+    fn trigger_prefetch(&self, index: usize) {
+        let config = self.render_config();
+        EffectRegistry::trigger_prefetch(
+            Arc::clone(&self.registry),
+            index,
+            Arc::clone(&self.device),
+            config,
+            Some(Arc::clone(&self.transient)),
+        );
     }
 
     fn render_config(&self) -> RenderConfig {
@@ -621,7 +725,8 @@ impl VizStage {
         if let Ok(settings) = self.links.settings.lock() {
             self.analyzer.sensitivity = settings.sensitivity;
             self.transition_speed = settings.transition_speed.clone();
-            let interval = Duration::from_secs(settings.preset_interval_secs);
+            let clamped = gviz_shell::config::clamp_preset_interval(settings.preset_interval_secs);
+            let interval = Duration::from_secs(clamped);
             if interval != self.preset_state.preset_interval {
                 self.preset_state.preset_interval = interval;
                 gviz_shell::logger::info(format!(
@@ -806,28 +911,52 @@ impl VizStage {
             return;
         }
 
-        // Compile eagerly so failures never start a crossfade into blackness.
-        let config = self.render_config();
-        let device = Arc::clone(&self.device);
-        let compile_ok = self.registry_owned(|reg| {
-            reg.activate(idx);
-            reg.get_or_compile_effect(idx, &device, &config).is_ok()
-        });
-        if !compile_ok {
-            gviz_shell::logger::error(format!(
-                "Switch to preset {idx} aborted (compile failed); staying on {old}"
-            ));
-            self.registry_owned(|reg| reg.activate(old));
+        if !transitioned {
+            // Instant switch (beat cuts): compile eagerly, cancel on failure.
+            let config = self.render_config();
+            let device = Arc::clone(&self.device);
+            let compile_ok = self.registry_owned(|reg| {
+                reg.activate(idx);
+                reg.get_or_compile_effect(idx, &device, &config).is_ok()
+            });
+            if !compile_ok {
+                gviz_shell::logger::error(format!(
+                    "Switch to preset {idx} aborted (compile failed); staying on {old}"
+                ));
+                self.registry_owned(|reg| reg.activate(old));
+                return;
+            }
+            self.preset_state.current_preset = idx;
+            self.preset_state.last_preset_advance = Instant::now();
             return;
         }
 
+        // Crossfaded switch: non-blocking — defer if target not cached.
+        if !self.is_effect_cached(idx) && idx != old {
+            let duration_s = self.transition_speed.transition_duration_ms() / 1000.0;
+            let mode = rand::random::<u32>() % 8;
+            self.trigger_prefetch(idx);
+            self.pending_transition = Some(PendingTransition {
+                old_effect_index: old,
+                new_effect_index: idx,
+                duration: duration_s,
+                mode,
+            });
+            gviz_shell::logger::info(format!(
+                "Transition {}->{} deferred (not yet cached) — compiling in background",
+                old, idx
+            ));
+            return;
+        }
+
+        // Target cached or same index — start crossfade immediately.
+        self.pending_transition = None;
+        // Update registry active index so post-transition render picks the right preset.
+        self.registry_owned(|reg| reg.activate(idx));
         self.preset_state.current_preset = idx;
         self.preset_state.last_preset_advance = Instant::now();
 
-        if !transitioned {
-            return;
-        }
-
+        let config = self.render_config();
         let duration_s = self.transition_speed.transition_duration_ms() / 1000.0;
         let mode = rand::random::<u32>() % 8;
         let mut t = TransitionState::begin(
@@ -1095,24 +1224,50 @@ impl VizStage {
 
     /// Auto-advance presets, beat cuts, and track-end advance (t-viz parity).
     fn tick_playback_automation(&mut self, delta: f32) {
+        // Promote any deferred transition whose background compile finished.
+        self.poll_pending_transition();
+
         self.sync_preset_totals();
 
         let is_beat = self.analyzer.last_beat();
         let playing = self.links.status.lock().map(|s| s.playing).unwrap_or(false);
 
         // Preset auto-advance (only while audio plays).
+        // Non-blocking: if the next preset isn't cached, defer and compile it in
+        // the background instead of freezing the render thread.
         let interval = self.preset_state.preset_interval;
-        if playing
+        let has_pending = self.pending_transition.is_some() || self.transition.is_some();
+        if !has_pending
+            && playing
             && !interval.is_zero()
             && self.preset_state.preset_repeat_mode != PresetRepeatMode::Off
             && self.preset_state.total_presets > 1
             && self.preset_state.last_preset_advance.elapsed() >= interval
         {
-            self.preset_state.cycle_preset_with_shuffle();
-            let target = self.preset_state.current_preset;
-            gviz_shell::logger::info(format!("Auto-advanced to preset {target}"));
-            self.switch_preset_to(target, true);
-            self.prefetch_neighbors();
+            let target = self.peek_next_preset();
+            let old = self.registry_owned(|reg| reg.active_index());
+            if target != old && !self.is_effect_cached(target) {
+                let duration_s = self.transition_speed.transition_duration_ms() / 1000.0;
+                let mode = rand::random::<u32>() % 8;
+                self.trigger_prefetch(target);
+                self.pending_transition = Some(PendingTransition {
+                    old_effect_index: old,
+                    new_effect_index: target,
+                    duration: duration_s,
+                    mode,
+                });
+                gviz_shell::logger::info(format!(
+                    "Auto-advance to {} deferred (not yet cached) — compiling in background",
+                    target
+                ));
+                // Don't bump last_preset_advance; poll_pending_transition will handle it.
+            } else {
+                self.preset_state.cycle_preset_with_shuffle();
+                let target = self.preset_state.current_preset;
+                gviz_shell::logger::info(format!("Auto-advanced to preset {target}"));
+                self.switch_preset_to(target, true);
+                self.prefetch_neighbors();
+            }
         }
 
         // Beat-detection cuts.

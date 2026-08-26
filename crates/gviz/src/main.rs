@@ -210,10 +210,12 @@ fn main() -> Result<()> {
             .get()
             .cloned()
             .unwrap_or_else(|| config.preset_dir.clone());
-        let interval = INTERVAL_OVERRIDE
-            .get()
-            .copied()
-            .unwrap_or(config.preset_interval);
+        let interval = gviz_shell::config::clamp_preset_interval(
+            INTERVAL_OVERRIDE
+                .get()
+                .copied()
+                .unwrap_or(config.preset_interval),
+        );
         let transition_speed = parse_transition_speed(
             TRANSITION_OVERRIDE
                 .get()
@@ -730,6 +732,11 @@ fn draw_settings_window(
 
             let mut interval = config.preset_interval.min(120) as i32;
             if ui.slider_i32("Advance Interval", &mut interval, 0, 120) {
+                let clamped = gviz_shell::config::clamp_preset_interval(interval as u64) as i32;
+                // Snap UI to clamped value (2-4 snap to 5; 0/1 stay).
+                if clamped != interval {
+                    interval = clamped;
+                }
                 actions.preset_interval = Some(interval as u64);
                 // Live: the stage re-reads settings each frame.
                 if let Ok(mut settings) = shared.settings.lock() {

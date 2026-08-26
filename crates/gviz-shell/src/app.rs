@@ -378,7 +378,7 @@ impl<S: Stage> Application<S> {
                 config.sensitivity = s;
             }
             if let Some(secs) = actions.preset_interval {
-                config.preset_interval = secs;
+                config.preset_interval = crate::config::clamp_preset_interval(secs);
             }
             if let Some(ts) = actions.transition_speed {
                 config.transition_speed = ts;

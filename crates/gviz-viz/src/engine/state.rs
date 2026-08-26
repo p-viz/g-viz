@@ -256,6 +256,40 @@ impl PresetState {
         }
         self.last_preset_advance = Instant::now();
     }
+
+    pub fn peek_next_preset(&self) -> usize {
+        if self.total_presets == 0 {
+            return 0;
+        }
+        if self.preset_shuffle && !self.preset_shuffle_order.is_empty() {
+            let order = &self.preset_shuffle_order;
+            let current_pos = order
+                .iter()
+                .position(|&idx| idx == self.current_preset)
+                .unwrap_or(0);
+            order[(current_pos + 1) % order.len()]
+        } else {
+            (self.current_preset + 1) % self.total_presets
+        }
+    }
+
+    pub fn peek_prev_preset(&self) -> usize {
+        if self.total_presets == 0 {
+            return 0;
+        }
+        if self.preset_shuffle && !self.preset_shuffle_order.is_empty() {
+            let order = &self.preset_shuffle_order;
+            let current_pos = order
+                .iter()
+                .position(|&idx| idx == self.current_preset)
+                .unwrap_or(0);
+            (current_pos as i32 - 1 + order.len() as i32) as usize % order.len()
+        } else if self.current_preset > 0 {
+            self.current_preset - 1
+        } else {
+            self.total_presets.saturating_sub(1)
+        }
+    }
 }
 
 /// UI display state: info bar mode, scroll position, demo message timer.

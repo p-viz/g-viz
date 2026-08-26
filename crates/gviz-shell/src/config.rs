@@ -32,6 +32,21 @@ pub struct Config {
     pub glitch_cuts: bool,
 }
 
+/// Production clamp for preset auto-advance: 0 = disabled, 1 = smoke-test
+/// exception, 2-4 clamp to 5s to avoid MilkDrop pipeline thrash.
+pub fn clamp_preset_interval(secs: u64) -> u64 {
+    match secs {
+        0 | 1 => secs,
+        2..=4 => {
+            crate::logger::warning(format!(
+                "preset_interval {secs}s below production minimum 5s — clamping to 5s (use 1 for smoke tests, 0 to disable)"
+            ));
+            5
+        }
+        _ => secs,
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -80,9 +95,13 @@ impl Config {
         config.apply_field(&value, &["devMode", "dev_mode"], |c, v| {
             c.dev_mode = v;
         });
-        config.apply_field(&value, &["presetInterval", "preset_interval"], |c, v| {
-            c.preset_interval = v;
-        });
+        config.apply_field(
+            &value,
+            &["presetInterval", "preset_interval"],
+            |c, v: u64| {
+                c.preset_interval = clamp_preset_interval(v);
+            },
+        );
         config.apply_field(&value, &["transitionSpeed", "transition_speed"], |c, v| {
             c.transition_speed = v;
         });
