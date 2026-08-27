@@ -96,11 +96,6 @@ impl AudioFeatures {
         }
     }
 
-    /// Set the spectral flux.
-    pub fn set_flux(&mut self, flux: f32) {
-        self.spectral_flux = flux;
-    }
-
     /// Set the beat flag.
     pub fn set_beat(&mut self, beat: bool) {
         self.beat = beat;
@@ -137,11 +132,6 @@ impl AudioFeatures {
         self.total_energy_att = total_energy_att;
     }
 
-    /// Set mono waveform.
-    pub fn set_waveform(&mut self, waveform: [f32; 512]) {
-        self.waveform = waveform;
-    }
-
     /// Set stereo waveforms.
     pub fn set_waveforms(&mut self, mono: [f32; 512], left: [f32; 512], right: [f32; 512]) {
         self.waveform = mono;
@@ -157,72 +147,6 @@ impl AudioFeatures {
     /// Set iDate (year, month, day, seconds).
     pub fn set_i_date(&mut self, date: [f32; 4]) {
         self.i_date = date;
-    }
-
-    /// Set bins data and return self (builder pattern).
-    pub fn with_flux(mut self, flux: f32) -> Self {
-        self.set_flux(flux);
-        self
-    }
-
-    /// Set beat flag and return self (builder pattern).
-    pub fn with_beat(mut self, beat: bool) -> Self {
-        self.set_beat(beat);
-        self
-    }
-
-    /// Set bins data and return self (builder pattern).
-    pub fn with_bins(mut self, bins: [f32; 512]) -> Self {
-        self.set_bins(bins);
-        self
-    }
-
-    /// Set linear bins data and return self (builder pattern).
-    pub fn with_linear_bins(mut self, left: [f32; 512], right: [f32; 512]) -> Self {
-        self.set_linear_bins(left, right);
-        self
-    }
-
-    /// Set milkdrop bins data and return self (builder pattern).
-    pub fn with_milkdrop_bins(mut self, left: [f32; 512], right: [f32; 512]) -> Self {
-        self.set_milkdrop_bins(left, right);
-        self
-    }
-
-    /// Set MilkDrop temporal attenuation values and return self (builder pattern).
-    pub fn with_milkdrop_attenuation(
-        mut self,
-        bass_att: f32,
-        mid_att: f32,
-        treble_att: f32,
-        total_energy_att: f32,
-    ) -> Self {
-        self.set_milkdrop_attenuation(bass_att, mid_att, treble_att, total_energy_att);
-        self
-    }
-
-    /// Set waveform data and return self (builder pattern).
-    pub fn with_waveform(mut self, waveform: [f32; 512]) -> Self {
-        self.set_waveform(waveform);
-        self
-    }
-
-    /// Set stereo waveforms data and return self (builder pattern).
-    pub fn with_waveforms(mut self, mono: [f32; 512], left: [f32; 512], right: [f32; 512]) -> Self {
-        self.set_waveforms(mono, left, right);
-        self
-    }
-
-    /// Set iAudioLevel (left/right RMS) and return self (builder pattern).
-    pub fn with_i_audio_level(mut self, l: f32, r: f32) -> Self {
-        self.set_i_audio_level(l, r);
-        self
-    }
-
-    /// Set iDate (year, month, day, seconds) and return self (builder pattern).
-    pub fn with_i_date(mut self, date: [f32; 4]) -> Self {
-        self.set_i_date(date);
-        self
     }
 }
 

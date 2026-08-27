@@ -47,7 +47,8 @@ struct BakedShapeDraw {
 }
 
 static SHARED_NOISE_TEXTURES: Mutex<Option<NoiseTextures>> = Mutex::new(None);
-static SHARED_RAND_TEXTURES: Mutex<Option<Vec<(wgpu::Texture, wgpu::TextureView)>>> = Mutex::new(None);
+static SHARED_RAND_TEXTURES: Mutex<Option<Vec<(wgpu::Texture, wgpu::TextureView)>>> =
+    Mutex::new(None);
 
 /// Baked custom-wave draw structure (flip mode).
 #[derive(Clone, Copy)]

@@ -1353,8 +1353,9 @@ impl Stage for VizStage {
                 .lock()
                 .expect("audio engine mutex poisoned");
 
-            // Effect-driven FFT attack/decay (MilkDrop presets override).
-            let (attack, decay) = {
+            // Effect-driven FFT attack/decay + MilkDrop gating (MilkDrop
+            // presets override the 0.15 defaults and band-relative values).
+            let ((attack, decay), is_milkdrop) = {
                 let config = self.render_config();
                 let device = Arc::clone(&self.device);
                 let mut guard = self.registry.lock().expect("registry mutex poisoned");
@@ -1363,15 +1364,16 @@ impl Stage for VizStage {
                     .map(|reg| {
                         let idx = reg.active_index();
                         reg.get_or_compile_effect(idx, &device, &config)
-                            .map(|effect| effect.get_fft_attack_decay())
+                            .map(|effect| (effect.get_fft_attack_decay(), effect.is_milkdrop()))
                     })
                     .unwrap_or(Err("no registry".into()))
                 {
-                    Ok((a, d)) => (a, d),
-                    Err(_) => (0.15, 0.15),
+                    Ok(((a, d), m)) => ((a, d), m),
+                    Err(_) => ((0.15, 0.15), false),
                 }
             };
             self.analyzer.set_fft_attack_decay(attack, decay);
+            self.analyzer.set_is_milkdrop(is_milkdrop);
 
             if let Some(features) = self.analyzer.analyze(&mut engine, delta) {
                 self.features = features;
@@ -1680,7 +1682,9 @@ impl Stage for VizStage {
                                         self.preset_state.current_preset = 0;
                                         reg_idx = 0;
                                         match reg.get_or_compile_effect(0, &device, &config) {
-                                            Ok(builtin_effect) => (Some(builtin_effect), Some((name, e))),
+                                            Ok(builtin_effect) => {
+                                                (Some(builtin_effect), Some((name, e)))
+                                            }
                                             Err(_) => (None, Some((name, e))),
                                         }
                                     }

@@ -13,6 +13,15 @@ use crate::fft::features::{AudioFeatures, BeatDetector};
 use crate::fft::processor::FFTProcessor;
 use rustfft::num_complex::Complex;
 
+/// Engine gain scale applied to the sensitivity setting.
+///
+/// Reclassified after user testing (2026-08): the response previously
+/// delivered by the "low" preset (0.5) is now the "default" (1.0).
+/// Effective gain = setting × 0.5, so the tested-good response sits at
+/// the default dial position and saved values keep their dial meaning.
+/// Mirrors t-viz `engine/frame.rs::SENSITIVITY_SCALE`.
+const SENSITIVITY_SCALE: f32 = 0.5;
+
 /// UTC date decomposition from Unix seconds (Howard Hinnant's algorithm;
 /// ported from t-viz `engine/app.rs`).
 fn unix_epoch_to_utc_date(secs: i64) -> (i64, u32, u32) {
@@ -58,6 +67,7 @@ struct AnalysisState {
     milkdrop_mid_long_avg: f32,
     milkdrop_treble_long_avg: f32,
     milkdrop_frame_count: usize,
+    is_milkdrop: bool,
     fft_attack: f32,
     fft_decay: f32,
     read_buf: Vec<f32>,
@@ -104,6 +114,7 @@ impl AnalysisState {
             milkdrop_mid_long_avg: 1.0,
             milkdrop_treble_long_avg: 1.0,
             milkdrop_frame_count: 0,
+            is_milkdrop: false,
             fft_attack: 0.15,
             fft_decay: 0.15,
             read_buf: vec![0.0f32; FFT_SIZE * 2],
@@ -134,6 +145,13 @@ impl AudioAnalyzer {
     pub fn set_fft_attack_decay(&mut self, attack: f32, decay: f32) {
         self.state.fft_attack = attack;
         self.state.fft_decay = decay;
+    }
+
+    /// Set whether the active effect is a MilkDrop preset. Gates the
+    /// MilkDrop-style relative/attenuation values on [`AudioFeatures`]
+    /// (t-viz parity: non-MilkDrop effects keep band-EMA relatives).
+    pub fn set_is_milkdrop(&mut self, is_milkdrop: bool) {
+        self.state.is_milkdrop = is_milkdrop;
     }
 
     pub fn last_beat(&self) -> bool {
@@ -261,6 +279,7 @@ impl AudioAnalyzer {
 
         let fft_attack = self.state.fft_attack;
         let fft_decay = self.state.fft_decay;
+        let sensitivity = self.sensitivity * SENSITIVITY_SCALE;
 
         let attack_coeff = if fft_attack > 0.0 {
             1.0 - (-dt / fft_attack).exp()
@@ -281,7 +300,7 @@ impl AudioAnalyzer {
             0.35,
             &mut self.state.eq_rolling_max,
             0.99,
-            self.sensitivity,
+            sensitivity,
             false,
             1.0,
         );
@@ -302,7 +321,7 @@ impl AudioAnalyzer {
             0.35,
             &mut self.state.linear_rolling_max_l,
             0.99,
-            self.sensitivity,
+            sensitivity,
             true,
             1.0,
             false,
@@ -315,7 +334,7 @@ impl AudioAnalyzer {
             0.35,
             &mut self.state.linear_rolling_max_r,
             0.99,
-            self.sensitivity,
+            sensitivity,
             true,
             1.0,
             false,
@@ -329,7 +348,7 @@ impl AudioAnalyzer {
             decay_coeff,
             &mut self.state.milkdrop_rolling_max_l,
             0.99,
-            self.sensitivity * 3.2,
+            sensitivity * 3.2,
             false,
             10.0,
             true,
@@ -342,7 +361,7 @@ impl AudioAnalyzer {
             decay_coeff,
             &mut self.state.milkdrop_rolling_max_r,
             0.99,
-            self.sensitivity * 3.2,
+            sensitivity * 3.2,
             false,
             10.0,
             true,
@@ -449,8 +468,6 @@ impl AudioAnalyzer {
             seconds_since_midnight,
         ];
 
-        // Non-MilkDrop effects use absolute values for attenuation until the
-        // MilkDrop preset path lands (then is_milkdrop gates these fields).
         let mut features = AudioFeatures::from_band_energy(&bands_energy);
         features.set_bins(bins);
         features.set_linear_bins(left_linear_bins, right_linear_bins);
@@ -458,11 +475,21 @@ impl AudioAnalyzer {
         features.set_waveforms(waveform, left_waveform, right_waveform);
         features.set_i_audio_level(rms_l, rms_r);
         features.set_i_date(i_date);
-        features.bass_rel = bass_rel;
-        features.mid_rel = mid_rel;
-        features.treble_rel = treble_rel;
-        features.total_energy_rel = total_energy_rel;
-        features.set_milkdrop_attenuation(bass_att, mid_att, treble_att, total_energy_att);
+
+        if self.state.is_milkdrop {
+            features.bass_rel = bass_rel;
+            features.mid_rel = mid_rel;
+            features.treble_rel = treble_rel;
+            features.total_energy_rel = total_energy_rel;
+            features.set_milkdrop_attenuation(bass_att, mid_att, treble_att, total_energy_att);
+        } else {
+            features.set_milkdrop_attenuation(
+                features.bass,
+                features.mid,
+                features.treble,
+                features.total_energy,
+            );
+        }
 
         let is_beat = self.state.beat_detector.detect(&features);
         features.set_beat(is_beat);
