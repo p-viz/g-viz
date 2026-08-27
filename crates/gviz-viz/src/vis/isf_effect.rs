@@ -10,6 +10,7 @@ use crate::vis::isf_uniform;
 use bytemuck::Zeroable;
 use bytemuck::cast_slice;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
 pub struct IsfEffect {
@@ -26,6 +27,8 @@ pub struct IsfEffect {
     isf_uniform_data: Vec<u8>,
     render_graph: RenderGraph,
     bind_groups_dirty: bool,
+    auto_phases: HashMap<String, f32>,
+    isf_image: Option<crate::vis::isf_texture::IsfImageTexture>,
 }
 
 impl IsfEffect {
@@ -44,6 +47,8 @@ impl IsfEffect {
             isf_uniform_data: Vec::new(),
             render_graph: RenderGraph::new(),
             bind_groups_dirty: true,
+            auto_phases: HashMap::new(),
+            isf_image: None,
         }
     }
 
@@ -79,8 +84,18 @@ impl IsfEffect {
         &mut self.render_graph
     }
 
-    fn serialize_isf_data(&self) -> Vec<u8> {
-        isf_uniform::create_isf_uniform_data(&self.isf_metadata.inputs)
+    fn serialize_isf_data(&mut self, features: &AudioFeatures, dt: f32) -> Vec<u8> {
+        let overrides = isf_uniform::generate_isf_auto_values(
+            &self.isf_metadata.inputs,
+            &mut self.auto_phases,
+            features,
+            dt,
+        );
+        isf_uniform::create_isf_uniform_data_with_overrides(&self.isf_metadata.inputs, &overrides)
+    }
+
+    pub(crate) fn isf_image_view(&self) -> Option<&wgpu::TextureView> {
+        self.isf_image.as_ref().map(|t| &t.view)
     }
 }
 
@@ -134,6 +149,15 @@ impl VisualEffect for IsfEffect {
         ));
         let sampler = pipeline::create_linear_sampler(device);
         self.sampler = Some(sampler);
+
+        let wants_image = self
+            .isf_metadata
+            .inputs
+            .iter()
+            .any(|p| matches!(p.type_.as_str(), "image" | "texture"));
+        if wants_image && self.isf_image.is_none() {
+            self.isf_image = crate::vis::isf_texture::create_pviz_texture(device);
+        }
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(&format!("{} Pipeline Layout", self.name)),
@@ -379,7 +403,11 @@ impl VisualEffect for IsfEffect {
             bytemuck::cast_slice(&features.bins),
         );
 
-        let isf_data = self.serialize_isf_data();
+        if let Some(image) = self.isf_image.as_mut() {
+            let _ = image.upload(queue);
+        }
+
+        let isf_data = self.serialize_isf_data(features, dt);
         if !isf_data.is_empty() {
             queue.write_buffer(
                 self.isf_uniform_buffer

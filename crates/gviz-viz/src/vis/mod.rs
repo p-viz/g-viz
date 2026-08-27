@@ -6,6 +6,7 @@ pub mod equaliser_bars;
 pub mod geom_pipelines;
 pub mod glitch;
 pub mod isf_effect;
+pub mod isf_texture;
 pub mod isf_uniform;
 pub mod milkdrop_effect;
 pub mod milkdrop_pipelines;

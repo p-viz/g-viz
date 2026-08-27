@@ -530,6 +530,17 @@ pub fn recreate_isf_bind_groups(
     audio_view_isf_wave: &wgpu::TextureView,
     feedback_view: Option<&wgpu::TextureView>,
 ) {
+    let wants_image = effect
+        .isf_metadata
+        .inputs
+        .iter()
+        .any(|p| matches!(p.type_.as_str(), "image" | "texture"));
+    let pviz_view: Option<wgpu::TextureView> = if wants_image {
+        effect.isf_image_view().cloned()
+    } else {
+        None
+    };
+
     if effect.isf_metadata.passes.is_empty() {
         let dummy_view = effect
             .dummy_texture()
@@ -539,6 +550,7 @@ pub fn recreate_isf_bind_groups(
             .as_ref()
             .expect("dummy texture view derived from init");
         let feed_view = feedback_view.unwrap_or(dummy_ref);
+        let channel0_view: &wgpu::TextureView = pviz_view.as_ref().unwrap_or(audio_view);
 
         let bg = crate::vis::bind_group::recreate_bind_group(
             device,
@@ -555,7 +567,7 @@ pub fn recreate_isf_bind_groups(
             None,
             effect.sampler().expect("sampler set in init()"),
             effect.dummy_texture(),
-            audio_view,
+            channel0_view,
             feed_view,
             effect.name(),
         );
@@ -699,6 +711,7 @@ pub fn recreate_isf_bind_groups(
                     .any(|p| p.type_ == "audio" || p.type_ == "audioFFT");
                 let mut next_channel = if has_audio_input { 2 } else { 1 };
                 let mut mapped_first_image = false;
+                let image_fallback: &wgpu::TextureView = pviz_view.as_ref().unwrap_or(audio_view);
 
                 for param in &isf_inputs {
                     match param.type_.as_str() {
@@ -709,11 +722,11 @@ pub fn recreate_isf_bind_groups(
                                 channel_views.push((1, audio_view_isf_fft));
                             } else if !has_audio_input && !mapped_first_image {
                                 mapped_first_image = true;
-                                channel_views.push((0, audio_view));
+                                channel_views.push((0, image_fallback));
                             } else {
                                 let ch = next_channel.min(9);
                                 next_channel += 1;
-                                channel_views.push((ch, audio_view));
+                                channel_views.push((ch, image_fallback));
                             }
                         }
                         _ => {}
