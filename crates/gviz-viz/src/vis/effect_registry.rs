@@ -13,10 +13,10 @@ fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Upper bound on the number of compiled effects cached in the LRU, chosen so
-/// their total GPU footprint stays well within typical VRAM. Each effect owns
-/// pipelines and several textures/buffers (~10-48 MB), so ~16 keeps it under
-/// ~1 GB regardless of the preset-corpus size.
-const MAX_CACHED_EFFECTS: usize = 16;
+/// their total GPU footprint stays well within typical VRAM. Keeping 5 cached
+/// effects (-1 previous, 0 current, +1..+3 upcoming prefetch) provides smooth
+/// transitions and fast manual navigation while minimizing GPU memory footprint.
+const MAX_CACHED_EFFECTS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PresetSource {
@@ -418,13 +418,11 @@ impl EffectRegistry {
     }
 
     pub fn cache_capacity(&self) -> usize {
-        // Bound VRAM: every cached effect owns GPU pipelines, noise/blur/rand/
-        // feedback textures and meshes (~10-48 MB each). The naive
-        // `presets.len() / 2` cap would reach 758 for the 1516-preset corpus,
-        // letting ~700 effects accumulate (~8 GB) before any eviction — OOM.
-        // Eviction drops the effect, which releases its GPU resources, so a
-        // small fixed bound keeps VRAM flat.
-        (15usize.max(self.presets.len() / 2)).min(MAX_CACHED_EFFECTS)
+        // Bound VRAM: every cached effect owns GPU pipelines, blur/feedback
+        // textures and buffers. Keeping up to 5 cached effects (-1 previous,
+        // 0 current, +1..+3 upcoming prefetch) provides smooth transitions
+        // while minimizing GPU memory footprint.
+        self.presets.len().clamp(1, MAX_CACHED_EFFECTS)
     }
 
     pub fn replace_at(&mut self, index: usize, effect: Box<dyn VisualEffect>) {
@@ -519,21 +517,21 @@ mod tests {
         let mut registry = EffectRegistry::new();
         assert_eq!(registry.cache.len(), 0);
 
-        // Register 15 effects
-        for i in 1..=15 {
+        // Register 5 effects
+        for i in 1..=5 {
             let name = format!("effect_{}", i);
             registry.register(Box::new(DummyEffect { name }));
         }
-        assert_eq!(registry.cache.len(), 15);
+        assert_eq!(registry.cache.len(), 5);
         assert_eq!(registry.cache[0].0, "effect_1");
 
-        // Register the 16th effect - should evict the first one
+        // Register the 6th effect - should evict the first one
         registry.register(Box::new(DummyEffect {
-            name: "effect_16".to_string(),
+            name: "effect_6".to_string(),
         }));
-        assert_eq!(registry.cache.len(), 15);
+        assert_eq!(registry.cache.len(), 5);
         assert_eq!(registry.cache[0].0, "effect_2");
-        assert_eq!(registry.cache[14].0, "effect_16");
+        assert_eq!(registry.cache[4].0, "effect_6");
         assert!(!registry.cache.iter().any(|(name, _)| name == "effect_1"));
     }
 
@@ -548,7 +546,7 @@ mod tests {
         assert_eq!(registry.cache.len(), 5);
         assert_eq!(registry.cache[0].0, "effect_1");
 
-        // Replace/update effect_2 - it should move to the end of the cache (MRU)
+        // Replacing effect_2 should bring it to the MRU position (tail)
         registry.replace_at(
             1,
             Box::new(DummyEffect {
@@ -557,8 +555,15 @@ mod tests {
         );
         assert_eq!(registry.cache.len(), 5);
         assert_eq!(registry.cache[4].0, "effect_2");
-        assert_eq!(registry.cache[0].0, "effect_1");
-        assert_eq!(registry.cache[1].0, "effect_3");
+
+        // Now evicting one should evict effect_1, leaving effect_2 alive
+        registry.register(Box::new(DummyEffect {
+            name: "effect_6".to_string(),
+        }));
+        assert_eq!(registry.cache.len(), 5);
+        assert_eq!(registry.cache[0].0, "effect_3");
+        assert!(registry.cache.iter().any(|(name, _)| name == "effect_2"));
+        assert!(!registry.cache.iter().any(|(name, _)| name == "effect_1"));
     }
 
     #[test]
@@ -579,25 +584,23 @@ mod tests {
     #[test]
     fn test_dynamic_cache_capacity() {
         let mut registry = EffectRegistry::new();
-        // Dynamic capacity is 15.max(presets.len() / 2)
-        // With 10 presets, capacity is 15
-        for i in 1..=10 {
+        // Dynamic capacity scales with presets up to MAX_CACHED_EFFECTS (5)
+        for i in 1..=3 {
             registry.register(Box::new(DummyEffect {
                 name: format!("effect_{}", i),
             }));
         }
-        assert_eq!(registry.cache_capacity(), 15);
+        assert_eq!(registry.cache_capacity(), 3);
 
-        // With 40 presets, capacity is capped at MAX_CACHED_EFFECTS (16)
-        for i in 11..=40 {
+        // With 40 presets, capacity is capped at MAX_CACHED_EFFECTS (5)
+        for i in 4..=40 {
             registry.register(Box::new(DummyEffect {
                 name: format!("effect_{}", i),
             }));
         }
         assert_eq!(registry.cache_capacity(), MAX_CACHED_EFFECTS);
 
-        // Large corpora must be capped so VRAM stays bounded (would otherwise
-        // be ~half the corpus, e.g. 758 for 1516 presets -> OOM).
+        // Large corpora must be capped so VRAM stays bounded
         for i in 41..=1500 {
             registry.register(Box::new(DummyEffect {
                 name: format!("effect_{}", i),

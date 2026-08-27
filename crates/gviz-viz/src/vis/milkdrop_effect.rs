@@ -46,6 +46,9 @@ struct BakedShapeDraw {
     thick: bool,
 }
 
+static SHARED_NOISE_TEXTURES: Mutex<Option<NoiseTextures>> = Mutex::new(None);
+static SHARED_RAND_TEXTURES: Mutex<Option<Vec<(wgpu::Texture, wgpu::TextureView)>>> = Mutex::new(None);
+
 /// Baked custom-wave draw structure (flip mode).
 #[derive(Clone, Copy)]
 struct BakedWaveDraw {
@@ -1041,23 +1044,36 @@ impl MilkDropEffect {
     }
 
     fn init_rand_textures(&mut self, device: &wgpu::Device) {
-        for n in 0..16 {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(&format!("Rand{:02} Texture", n)),
-                size: wgpu::Extent3d {
-                    width: 64,
-                    height: 64,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.rand_textures[n] = Some((tex, view));
+        let mut guard = SHARED_RAND_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let mut textures = Vec::with_capacity(16);
+            for n in 0..16 {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(&format!("Rand{:02} Texture", n)),
+                    size: wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                textures.push((tex, view));
+            }
+            *guard = Some(textures);
+        }
+        if let Some(ref shared) = *guard {
+            self.rand_textures = shared
+                .iter()
+                .map(|(t, v)| Some((t.clone(), v.clone())))
+                .collect();
         }
     }
 }
@@ -1597,72 +1613,78 @@ impl VisualEffect for MilkDropEffect {
             },
         )));
 
-        let lq_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Noise LQ Texture"),
-            size: wgpu::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let mq_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Noise MQ Texture"),
-            size: wgpu::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let hq_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Noise HQ Texture"),
-            size: wgpu::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let vol_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Noise Vol Atlas Texture"),
-            size: wgpu::Extent3d {
-                width: 1024,
-                height: 32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let lq_view = lq_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let mq_view = mq_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let hq_view = hq_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let vol_view = vol_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        self.noise_textures = Some(NoiseTextures {
-            lq: (lq_tex, lq_view),
-            mq: (mq_tex, mq_view),
-            hq: (hq_tex, hq_view),
-            vol_hq: (vol_tex, vol_view),
-        });
+        let mut noise_guard = SHARED_NOISE_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if noise_guard.is_none() {
+            let lq_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Noise LQ Texture"),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let mq_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Noise MQ Texture"),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let hq_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Noise HQ Texture"),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let vol_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Noise Vol Atlas Texture"),
+                size: wgpu::Extent3d {
+                    width: 1024,
+                    height: 32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let lq_view = lq_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mq_view = mq_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let hq_view = hq_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let vol_view = vol_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            *noise_guard = Some(NoiseTextures {
+                lq: (lq_tex, lq_view),
+                mq: (mq_tex, mq_view),
+                hq: (hq_tex, hq_view),
+                vol_hq: (vol_tex, vol_view),
+            });
+        }
+        self.noise_textures = noise_guard.as_ref().cloned();
 
         self.dummy_texture = Some(crate::vis::bind_group::create_dummy_ichannel_texture(
             device,

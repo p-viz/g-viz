@@ -13,6 +13,7 @@ use crate::shaders::isf::IsfMetadata;
 use std::sync::{Arc, Mutex};
 
 /// Holds MilkDrop noise texture resources.
+#[derive(Clone)]
 pub struct NoiseTextures {
     pub lq: (wgpu::Texture, wgpu::TextureView),
     pub mq: (wgpu::Texture, wgpu::TextureView),
