@@ -19,6 +19,11 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
+/// Maximum number of u32 words in the geometry draw-plan storage buffer (binding 30).
+/// Sized to 65536 u32s (256 KB) to accommodate presets with large draw plans
+/// (e.g. shapes with up to 1024 instances, waves, motion vectors).
+const MAX_GEOM_PLAN_U32S: usize = 65536;
+
 /// GPU-side buffers for the P3 geometry compute pass.
 struct GeometryComputeBuffers {
     plan: wgpu::Buffer,
@@ -1333,7 +1338,7 @@ impl VisualEffect for MilkDropEffect {
             self.geom_vertex_buffer = Some(geom_vertex_buf.clone());
             let plan_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{} Geom Plan", self.name)),
-                size: 8192 * 4,
+                size: (MAX_GEOM_PLAN_U32S * 4) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -2425,6 +2430,11 @@ impl VisualEffect for MilkDropEffect {
                         resolution,
                     );
                     plan = cpu_plan;
+                }
+                if plan.len() > MAX_GEOM_PLAN_U32S {
+                    let entries = (MAX_GEOM_PLAN_U32S - 1) / 4;
+                    plan.truncate(1 + entries * 4);
+                    plan[0] = entries as u32;
                 }
                 queue.write_buffer(&gbufs.plan, 0, bytemuck::cast_slice(&plan));
 

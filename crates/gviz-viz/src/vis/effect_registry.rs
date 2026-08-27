@@ -14,9 +14,9 @@ fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Upper bound on the number of compiled effects cached in the LRU, chosen so
 /// their total GPU footprint stays well within typical VRAM. Each effect owns
-/// pipelines and several textures/buffers (~10-30 MB), so ~32 keeps it under
+/// pipelines and several textures/buffers (~10-48 MB), so ~16 keeps it under
 /// ~1 GB regardless of the preset-corpus size.
-const MAX_CACHED_EFFECTS: usize = 32;
+const MAX_CACHED_EFFECTS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PresetSource {
@@ -419,7 +419,7 @@ impl EffectRegistry {
 
     pub fn cache_capacity(&self) -> usize {
         // Bound VRAM: every cached effect owns GPU pipelines, noise/blur/rand/
-        // feedback textures and meshes (~10-30 MB each). The naive
+        // feedback textures and meshes (~10-48 MB each). The naive
         // `presets.len() / 2` cap would reach 758 for the 1516-preset corpus,
         // letting ~700 effects accumulate (~8 GB) before any eviction — OOM.
         // Eviction drops the effect, which releases its GPU resources, so a
@@ -588,13 +588,13 @@ mod tests {
         }
         assert_eq!(registry.cache_capacity(), 15);
 
-        // With 40 presets, capacity is 20
+        // With 40 presets, capacity is capped at MAX_CACHED_EFFECTS (16)
         for i in 11..=40 {
             registry.register(Box::new(DummyEffect {
                 name: format!("effect_{}", i),
             }));
         }
-        assert_eq!(registry.cache_capacity(), 20);
+        assert_eq!(registry.cache_capacity(), MAX_CACHED_EFFECTS);
 
         // Large corpora must be capped so VRAM stays bounded (would otherwise
         // be ~half the corpus, e.g. 758 for 1516 presets -> OOM).
