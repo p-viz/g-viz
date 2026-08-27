@@ -21,7 +21,6 @@ use crate::shaders::ShaderFormat;
 use crate::shaders::loader::discover_shaders_with_check;
 use crate::vis::effect_registry::{EffectRegistry, PresetSource};
 use crate::vis::effect_trait::VisualEffect;
-use crate::vis::equaliser_bars::EqualiserBarsEffect;
 use gviz_shell::stage::Stage;
 use notify::RecommendedWatcher;
 use std::path::{Path, PathBuf};
@@ -295,7 +294,7 @@ pub struct VizStage {
     last_delta: f32,
     analyzer: AudioAnalyzer,
     features: AudioFeatures,
-    fallback: EqualiserBarsEffect,
+    last_successful_index: Option<usize>,
     /// Final composite destination; copied to the swapchain each frame.
     scene_target: RenderTexture,
     feedback_target: RenderTexture,
@@ -370,10 +369,6 @@ impl VizStage {
             enable_profiling: false,
         };
         let render_cfg_shared = Arc::new(Mutex::new(render_config.clone()));
-
-        // Always-initialized fallback used while a preset compiles or fails.
-        let mut fallback = EqualiserBarsEffect::new();
-        fallback.init(&device, &render_config);
 
         // Offscreen targets + audio textures (t-viz GpuRenderer parity).
         let scene_target = create_render_texture(&device, &render_config);
@@ -453,7 +448,7 @@ impl VizStage {
             last_delta: 0.016,
             analyzer: AudioAnalyzer::new(sensitivity),
             features: AudioFeatures::default(),
-            fallback,
+            last_successful_index: None,
             scene_target,
             feedback_target,
             intermediate_target,
@@ -584,6 +579,8 @@ impl VizStage {
             Ok(()) => {
                 // Success: clear this index's failure memory.
                 self.activation_failed_key = None;
+                self.last_successful_index = Some(index);
+                self.preset_state.current_preset = index;
             }
             Err((prev, e)) => {
                 let key = format!("activation|{index}|{e}");
@@ -596,18 +593,16 @@ impl VizStage {
         }
     }
 
-    /// Queue background compilation of the active index's neighbors.
+    /// Queue background compilation of the active index's neighbors (next and previous presets).
     fn prefetch_neighbors(&mut self) {
         let len = self.registry_owned(|reg| reg.len());
         if len < 2 {
             return;
         }
-        let active = self.registry_owned(|reg| reg.active_index());
         let config = self.render_config();
-        let mut prefetched = Vec::with_capacity(4);
-        for delta in [-1i32, 1] {
-            let target = (active as i32 + delta).rem_euclid(len as i32) as usize;
-            prefetched.push(target);
+        let next = self.peek_next_preset();
+        let prev = self.peek_prev_preset();
+        for target in [next, prev] {
             EffectRegistry::trigger_prefetch(
                 Arc::clone(&self.registry),
                 target,
@@ -615,31 +610,6 @@ impl VizStage {
                 config.clone(),
                 Some(Arc::clone(&self.transient)),
             );
-        }
-        // Random-aware: sample up to 2 uncached presets uniformly so random
-        // jumps (shuffle) hit a warm cache more often.
-        if len > 6 {
-            let candidates: Vec<usize> = self.registry_owned(|reg| {
-                (0..len)
-                    .filter(|&i| !prefetched.contains(&i) && i != active)
-                    .filter(|&i| !reg.is_cached(i) && !reg.is_in_flight(i))
-                    .collect()
-            });
-            if !candidates.is_empty() {
-                use rand::seq::SliceRandom;
-                let mut rng = rand::thread_rng();
-                let mut shuffled = candidates;
-                shuffled.shuffle(&mut rng);
-                for &idx in shuffled.iter().take(2) {
-                    EffectRegistry::trigger_prefetch(
-                        Arc::clone(&self.registry),
-                        idx,
-                        Arc::clone(&self.device),
-                        config.clone(),
-                        Some(Arc::clone(&self.transient)),
-                    );
-                }
-            }
         }
     }
 
@@ -655,10 +625,29 @@ impl VizStage {
         let Some(pending) = self.pending_transition.clone() else {
             return false;
         };
-        if !self.is_effect_cached(pending.new_effect_index) {
+        let (cached, in_flight) = self.registry_owned(|reg| {
+            (
+                reg.is_cached(pending.new_effect_index),
+                reg.is_in_flight(pending.new_effect_index),
+            )
+        });
+        if !cached {
+            if !in_flight {
+                // Background prefetch completed but failed (not in cache and not in flight):
+                // cancel pending transition, advance past the broken preset, and reset timer for next auto-advance.
+                gviz_shell::logger::warning(format!(
+                    "Deferred transition to {} aborted (compile failed in background); skipping to next preset",
+                    pending.new_effect_index
+                ));
+                self.pending_transition = None;
+                self.preset_state.cycle_preset_with_shuffle();
+                self.preset_state.last_preset_advance = Instant::now();
+            }
             return false;
         }
         self.pending_transition = None;
+        self.preset_state.current_preset = pending.new_effect_index;
+        self.preset_state.last_preset_advance = Instant::now();
         let config = self.render_config();
         let device = Arc::clone(&self.device);
         let mut t = TransitionState::begin(
@@ -682,6 +671,7 @@ impl VizStage {
         }
         drop(guard);
         self.transition = Some(t);
+        self.prefetch_neighbors();
         gviz_shell::logger::info(format!(
             "Deferred transition to {} now ready — crossfading",
             pending.new_effect_index
@@ -926,6 +916,7 @@ impl VizStage {
                 self.registry_owned(|reg| reg.activate(old));
                 return;
             }
+            self.last_successful_index = Some(idx);
             self.preset_state.current_preset = idx;
             self.preset_state.last_preset_advance = Instant::now();
             return;
@@ -951,9 +942,6 @@ impl VizStage {
 
         // Target cached or same index — start crossfade immediately.
         self.pending_transition = None;
-        // Update registry active index so post-transition render picks the right preset.
-        self.registry_owned(|reg| reg.activate(idx));
-        self.preset_state.current_preset = idx;
         self.preset_state.last_preset_advance = Instant::now();
 
         let config = self.render_config();
@@ -1642,13 +1630,25 @@ impl Stage for VizStage {
                         pass.draw(0..3, 0..1);
                     }
                     if done {
+                        if let Some(reg) = guard.as_mut() {
+                            reg.activate(new_index);
+                        }
+                        self.preset_state.current_preset = new_index;
+                        self.last_successful_index = Some(new_index);
+                        self.preset_state.last_preset_advance = Instant::now();
                         clear_transition = true;
                     }
                 } else {
-                    // A side failed to compile: abort the crossfade. The
-                    // registry already sits on the new preset; keep whatever
-                    // the normal path renders next frame.
-                    gviz_shell::logger::warning("Transition aborted (compile failure)");
+                    // A side failed to compile: abort the crossfade. Revert to old preset, skip failed target.
+                    gviz_shell::logger::warning(
+                        "Transition aborted (compile failure); skipping to next preset",
+                    );
+                    if let Some(reg) = guard.as_mut() {
+                        reg.activate(old_index);
+                    }
+                    self.preset_state.current_preset = old_index;
+                    self.preset_state.cycle_preset_with_shuffle();
+                    self.preset_state.last_preset_advance = Instant::now();
                     clear_transition = true;
                 }
                 if !clear_transition {
@@ -1659,71 +1659,93 @@ impl Stage for VizStage {
                 // Resolve with the preset name captured for one-shot failure
                 // logging (resolve_effect itself is deliberately silent — it
                 // is probed several times per frame).
+                let mut reg_idx = guard.as_ref().map(|r| r.active_index()).unwrap_or(0);
                 let (resolved, fail_info) = {
                     let reg = guard.as_mut().expect("registry present");
-                    let idx = reg.active_index();
-                    let name = reg.presets[idx % reg.presets.len()].name.clone();
-                    match reg.get_or_compile_effect(idx, &device, &config) {
+                    let name = reg.presets[reg_idx % reg.presets.len()].name.clone();
+                    match reg.get_or_compile_effect(reg_idx, &device, &config) {
                         Ok(effect) => (Some(effect), None),
-                        Err(e) => (None, Some((name, e))),
+                        Err(e) => {
+                            // Target failed: try remaining on last_successful_index if available
+                            if let Some(prev_idx) = self.last_successful_index
+                                && prev_idx != reg_idx
+                            {
+                                reg.activate(prev_idx);
+                                self.preset_state.current_preset = prev_idx;
+                                reg_idx = prev_idx;
+                                match reg.get_or_compile_effect(prev_idx, &device, &config) {
+                                    Ok(prev_effect) => (Some(prev_effect), Some((name, e))),
+                                    Err(_) => {
+                                        reg.activate(0);
+                                        self.preset_state.current_preset = 0;
+                                        reg_idx = 0;
+                                        match reg.get_or_compile_effect(0, &device, &config) {
+                                            Ok(builtin_effect) => (Some(builtin_effect), Some((name, e))),
+                                            Err(_) => (None, Some((name, e))),
+                                        }
+                                    }
+                                }
+                            } else {
+                                reg.activate(0);
+                                self.preset_state.current_preset = 0;
+                                reg_idx = 0;
+                                match reg.get_or_compile_effect(0, &device, &config) {
+                                    Ok(builtin_effect) => (Some(builtin_effect), Some((name, e))),
+                                    Err(_) => (None, Some((name, e))),
+                                }
+                            }
+                        }
                     }
                 };
-                match resolved {
-                    Some(effect) => {
-                        failure_key = None;
-                        effect.update(
-                            &self.queue,
-                            &self.features,
-                            self.time,
-                            self.last_delta,
-                            (self.width, self.height),
-                        );
-                        effect.bind_textures(
-                            &self.device,
-                            at_view,
-                            at_fft_view,
-                            at_wave_view,
-                            &self.feedback_target.view,
-                            &self.intermediate_target.view,
-                        );
-                        if let Some(graph) = effect.render_graph() {
-                            let external_textures = [("audio".to_string(), at_view)];
-                            graph.execute_with_callback(
-                                encoder,
-                                &self.scene_target.view,
-                                &external_textures,
-                                &self.features,
-                                |enc: &mut wgpu::CommandEncoder, node_name: &str| {
-                                    if node_name == "Composite Pass" && effect.is_milkdrop() {
-                                        effect.render_blurs(enc, &self.device);
-                                    }
-                                },
-                            );
-                        } else {
-                            effect.render(
-                                encoder,
-                                &self.scene_target.view,
-                                Some(&self.intermediate_target.view),
-                                Some(&self.feedback_target.view),
-                            );
-                        }
+                if let Some((name, e)) = fail_info {
+                    let key = format!("{name}|{e}");
+                    if failure_key.as_deref() != Some(key.as_str()) {
+                        gviz_shell::logger::error(format!("Preset '{name}' failed: {e}"));
+                        failure_key = Some(key);
                     }
-                    None => {
-                        let (name, e) = fail_info.expect("failure info present on None");
-                        let key = format!("{name}|{e}");
-                        if failure_key.as_deref() != Some(key.as_str()) {
-                            gviz_shell::logger::error(format!("Preset '{name}' failed: {e}"));
-                            failure_key = Some(key);
-                        }
-                        self.fallback.update(
-                            &self.queue,
+                    self.preset_state.cycle_preset_with_shuffle();
+                    self.preset_state.last_preset_advance = Instant::now();
+                } else {
+                    failure_key = None;
+                }
+
+                if let Some(effect) = resolved {
+                    self.last_successful_index = Some(reg_idx);
+                    effect.update(
+                        &self.queue,
+                        &self.features,
+                        self.time,
+                        self.last_delta,
+                        (self.width, self.height),
+                    );
+                    effect.bind_textures(
+                        &self.device,
+                        at_view,
+                        at_fft_view,
+                        at_wave_view,
+                        &self.feedback_target.view,
+                        &self.intermediate_target.view,
+                    );
+                    if let Some(graph) = effect.render_graph() {
+                        let external_textures = [("audio".to_string(), at_view)];
+                        graph.execute_with_callback(
+                            encoder,
+                            &self.scene_target.view,
+                            &external_textures,
                             &self.features,
-                            self.time,
-                            self.last_delta,
-                            (self.width, self.height),
+                            |enc: &mut wgpu::CommandEncoder, node_name: &str| {
+                                if node_name == "Composite Pass" && effect.is_milkdrop() {
+                                    effect.render_blurs(enc, &self.device);
+                                }
+                            },
                         );
-                        self.fallback
-                            .render(encoder, &self.scene_target.view, None, None);
+                    } else {
+                        effect.render(
+                            encoder,
+                            &self.scene_target.view,
+                            Some(&self.intermediate_target.view),
+                            Some(&self.feedback_target.view),
+                        );
                     }
                 }
             }
@@ -1791,7 +1813,6 @@ impl Stage for VizStage {
         self.scene_target = create_render_texture(&self.device, &config);
         self.feedback_target = create_render_texture(&self.device, &config);
         self.intermediate_target = create_render_texture(&self.device, &config);
-        self.fallback.init(&self.device, &config);
         *self.registry.lock().expect("registry mutex poisoned") =
             Some(Self::build_registry(&self.preset_dir, self.dev_mode));
 
