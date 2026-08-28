@@ -78,11 +78,23 @@ impl Renderer {
         }))
         .map_err(|_| RenderError::NoAdapter)?;
 
+        let info = adapter.get_info();
+        crate::logger::info(format!(
+            "Using GPU adapter: {} ({:?}) on backend {:?}",
+            info.name, info.device_type, info.backend
+        ));
+
+        // Limit sub-allocated block sizes to 16 MB..64 MB to prevent wgpu/wgpu-hal
+        // from over-allocating 2 GB–4 GB heap buffers for ~48 MB shader workloads.
+        let memory_hints = wgpu::MemoryHints::Manual {
+            suballocated_device_memory_block_size: (16 * 1024 * 1024)..(64 * 1024 * 1024),
+        };
+
         let (device, queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("gviz-device"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             trace: wgpu::Trace::Off,
         }))?;
