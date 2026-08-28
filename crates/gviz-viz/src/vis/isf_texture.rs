@@ -1,5 +1,7 @@
 static PVIZ_JPG: &[u8] = include_bytes!("../../assets/textures/pviz.jpg");
 
+use crate::vis::shadertoy_textures::flip_rows_rgba;
+
 /// Embedded p-viz placeholder image allocated as a GPU texture.
 ///
 /// Allocated on the device during effect init; pixel upload is deferred to
@@ -49,6 +51,11 @@ impl IsfImageTexture {
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
 
+        // ISF samples image inputs with GL semantics (UV origin bottom-left),
+        // so flip rows at upload — WebGL UNPACK_FLIP_Y_WEBGL parity, same as
+        // the Shadertoy vflip path. The asset itself stays upright.
+        let data = flip_rows_rgba(rgba.as_raw(), w, h, 4);
+
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -56,7 +63,7 @@ impl IsfImageTexture {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            rgba.as_raw(),
+            &data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4 * w),
