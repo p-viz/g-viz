@@ -124,6 +124,20 @@ pub struct MilkDropEffect {
     has_custom_warp: bool,
     render_graph: RenderGraph,
     bind_groups_dirty: bool,
+    /// Dual-phase bind group cache (see
+    /// `dynamic_effect::NodeBgVariantCache`). Populated on a
+    /// `bind_groups_dirty` epoch; per-frame `bind_textures` rebinds then only
+    /// select the variant matching the current feedback phase (Arc clone —
+    /// no ~28-entry bind group rebuilds and descriptor churn every frame).
+    node_bg_cache: Vec<crate::vis::dynamic_effect::NodeBgVariantCache>,
+    /// Blur1 bind groups indexed by the feedback swap state (its source
+    /// ping-pongs between the graph's feedback textures).
+    blur_bg_variants: [Option<wgpu::BindGroup>; 2],
+    /// Blur2/blur3 bind groups — their sources (blur1/blur2 textures) are
+    /// phase-independent, so a single build serves every frame.
+    blur_fixed_bgs: [Option<wgpu::BindGroup>; 2],
+    /// Monotonic count of dual-phase cache rebuilds (observability/tests).
+    bg_cache_rebuilds: u64,
     /// Geometry consts buffer (binding 31, 1600 floats) — shared with
     /// compute passes at offset 256 for the warp field. Also bound to
     /// fragment warp for D-02(A) mesh-equivalent sampling.
@@ -548,6 +562,10 @@ impl MilkDropEffect {
             has_custom_warp,
             render_graph: RenderGraph::new(),
             bind_groups_dirty: true,
+            node_bg_cache: Vec::new(),
+            blur_bg_variants: [None, None],
+            blur_fixed_bgs: [None, None],
+            bg_cache_rebuilds: 0,
             geom_consts_buffer: None,
             texpack_texture_name: None,
             texpack_texture_view: None,
@@ -734,6 +752,134 @@ impl MilkDropEffect {
 
     pub fn name_str(&self) -> &str {
         &self.name
+    }
+
+    /// True when the dual-phase bind group cache must be rebuilt (epoch
+    /// invalidation: init, graph rebuild, audio rebind).
+    pub fn bind_group_cache_dirty(&self) -> bool {
+        self.bind_groups_dirty
+    }
+
+    pub fn set_bind_group_cache_dirty(&mut self, dirty: bool) {
+        self.bind_groups_dirty = dirty;
+    }
+
+    pub fn node_bg_cache(&self) -> &[crate::vis::dynamic_effect::NodeBgVariantCache] {
+        &self.node_bg_cache
+    }
+
+    pub fn set_node_bg_cache(
+        &mut self,
+        cache: Vec<crate::vis::dynamic_effect::NodeBgVariantCache>,
+    ) {
+        self.node_bg_cache = cache;
+    }
+
+    pub fn blur_bg_variants(&self) -> &[Option<wgpu::BindGroup>; 2] {
+        &self.blur_bg_variants
+    }
+
+    pub fn blur_fixed_bgs(&self) -> &[Option<wgpu::BindGroup>; 2] {
+        &self.blur_fixed_bgs
+    }
+
+    pub fn set_blur_bg_cache(
+        &mut self,
+        variants: [Option<wgpu::BindGroup>; 2],
+        fixed: [Option<wgpu::BindGroup>; 2],
+    ) {
+        self.blur_bg_variants = variants;
+        self.blur_fixed_bgs = fixed;
+    }
+
+    pub fn bg_cache_rebuilds(&self) -> u64 {
+        self.bg_cache_rebuilds
+    }
+
+    pub fn record_bg_cache_rebuild(&mut self) {
+        self.bg_cache_rebuilds += 1;
+    }
+
+    /// Build one blur-chain bind group sampling `src_view`. Shared by the
+    /// dual-phase cache build (rebind path) and the per-frame fallback in
+    /// `render_blurs`.
+    pub fn build_blur_bind_group(
+        &self,
+        device: &wgpu::Device,
+        src_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let dummy_view = bind_group::dummy_view_helper(&self.dummy_texture);
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self
+                    .uniform_buffer
+                    .as_ref()
+                    .expect("uniform_buffer set in init()")
+                    .as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: self
+                    .storage_buffer
+                    .as_ref()
+                    .expect("storage_buffer set in init()")
+                    .as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(src_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 24,
+                resource: wgpu::BindingResource::Sampler(
+                    self.sampler.as_ref().expect("sampler set in init()"),
+                ),
+            },
+        ];
+
+        if let Some(ref milkdrop_buf) = self.milkdrop_uniform_buffer {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 25,
+                resource: milkdrop_buf.as_entire_binding(),
+            });
+        }
+        if let Some(ref hue_buf) = self.hue_buffer {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 26,
+                resource: hue_buf.as_entire_binding(),
+            });
+        }
+        if let Some(ref consts_buf) = self.geom_consts_buffer {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 31,
+                resource: consts_buf.as_entire_binding(),
+            });
+        }
+
+        for n in 0..10 {
+            let tex_binding = (4 + n * 2) as u32;
+            let samp_binding = (4 + n * 2 + 1) as u32;
+            entries.push(wgpu::BindGroupEntry {
+                binding: tex_binding,
+                resource: wgpu::BindingResource::TextureView(&dummy_view),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: samp_binding,
+                resource: wgpu::BindingResource::Sampler(
+                    self.sampler.as_ref().expect("sampler set in init()"),
+                ),
+            });
+        }
+
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Blur Bind Group"),
+            layout: self
+                .bind_group_layout
+                .as_ref()
+                .expect("bind_group_layout set in init()"),
+            entries: &entries,
+        })
     }
 
     fn write_spectrum_noise_2d(
@@ -1586,23 +1732,18 @@ impl VisualEffect for MilkDropEffect {
 
         // CPU-only path: create the geometry vertex buffer here. When the
         // GPU compute is active it was already created (VERTEX|STORAGE)
-        // above and the kernel owns its contents.
+        // above and the kernel owns its contents. Contents are
+        // zero-initialized by WebGPU; the first update() overwrites exactly
+        // the planned vertex ranges, so no host-side staging upload is
+        // needed here (create_buffer_init would stage 2 MB per compile).
         if self.geom_vertex_buffer.is_none() {
-            let dummy_geom = vec![
-                GeometryVertex {
-                    position: [0.0, 0.0],
-                    color: [0.0, 0.0, 0.0, 0.0],
-                    uv: [0.0, 0.0]
-                };
-                65536
-            ];
-            self.geom_vertex_buffer = Some(Arc::new(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
+            self.geom_vertex_buffer =
+                Some(Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(&format!("{} Geometry Vertex Buffer", self.name)),
-                    contents: bytemuck::cast_slice(&dummy_geom),
+                    size: 65536 * std::mem::size_of::<GeometryVertex>() as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                },
-            )));
+                    mapped_at_creation: false,
+                })));
         }
 
         let (geom_pipes, geom_tex_bgl) = GeometryPipelines::new(device, config.texture_format);
@@ -2546,7 +2687,8 @@ impl VisualEffect for MilkDropEffect {
             audio_view,
             Some(feedback_view),
         );
-        self.bind_groups_dirty = false;
+        // The rebind path owns `bind_groups_dirty`: a cache miss rebuilds
+        // both phase variants and clears the flag; a hit only reselects.
     }
 
     fn is_multi_pass(&self) -> bool {
@@ -2572,97 +2714,28 @@ impl VisualEffect for MilkDropEffect {
             Some(p) => p,
             None => return,
         };
-        let sampler = match self.sampler.as_ref() {
-            Some(s) => s,
-            None => return,
-        };
-        let bind_group_layout = match self.bind_group_layout.as_ref() {
-            Some(bgl) => bgl,
-            None => return,
-        };
+        let _ = device; // only needed by the on-demand fallback builds below
 
-        let make_blur_bg = |src_view: &wgpu::TextureView| -> wgpu::BindGroup {
-            let dummy_view = bind_group::dummy_view_helper(&self.dummy_texture);
-            let mut entries = vec![
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self
-                        .uniform_buffer
-                        .as_ref()
-                        .expect("uniform_buffer set in init()")
-                        .as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self
-                        .storage_buffer
-                        .as_ref()
-                        .expect("storage_buffer set in init()")
-                        .as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 24,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ];
-
-            if let Some(ref milkdrop_buf) = self.milkdrop_uniform_buffer {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 25,
-                    resource: milkdrop_buf.as_entire_binding(),
-                });
-            }
-            if let Some(ref hue_buf) = self.hue_buffer {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 26,
-                    resource: hue_buf.as_entire_binding(),
-                });
-            }
-            if let Some(ref consts_buf) = self.geom_consts_buffer {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 31,
-                    resource: consts_buf.as_entire_binding(),
-                });
-            }
-
-            for n in 0..10 {
-                let tex_binding = (4 + n * 2) as u32;
-                let samp_binding = (4 + n * 2 + 1) as u32;
-                entries.push(wgpu::BindGroupEntry {
-                    binding: tex_binding,
-                    resource: wgpu::BindingResource::TextureView(&dummy_view),
-                });
-                entries.push(wgpu::BindGroupEntry {
-                    binding: samp_binding,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                });
-            }
-
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Blur Bind Group"),
-                layout: bind_group_layout,
-                entries: &entries,
-            })
-        };
+        // Cached bind groups: blur1's source ping-pongs with the feedback
+        // phase, blur2/blur3 sample fixed blur-chain textures. The cache is
+        // populated by the rebind path (recreate_milkdrop_bind_groups);
+        // the unwrap_or_else fallback covers any pre-rebind invocation.
+        let swapped = *self
+            .render_graph
+            .feedback_swapped
+            .borrow()
+            .get("feedback")
+            .unwrap_or(&false);
 
         // Blur1: source is the feedback texture (correct view based on swap state)
-        if let Some((_, blur1_view)) = self.blur_textures[0].as_ref() {
-            let feedback_view = match self.render_graph.feedback_texture_views.get("feedback") {
-                Some(views) => {
-                    let swapped = self.render_graph.feedback_swapped.borrow();
-                    if *swapped.get("feedback").unwrap_or(&false) {
-                        &views.0
-                    } else {
-                        &views.1
-                    }
-                }
-                None => return,
-            };
-            let blur1_bg = make_blur_bg(feedback_view);
+        if let (Some((_, blur1_view)), Some((v0, v1))) = (
+            self.blur_textures[0].as_ref(),
+            self.render_graph.feedback_texture_views.get("feedback"),
+        ) {
+            let feedback_view = if swapped { v0 } else { v1 };
+            let blur1_bg = self.blur_bg_variants[swapped as usize]
+                .clone()
+                .unwrap_or_else(|| self.build_blur_bind_group(device, feedback_view));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Blur1 Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2687,7 +2760,9 @@ impl VisualEffect for MilkDropEffect {
             self.blur_textures[1].as_ref(),
             self.blur_textures[0].as_ref(),
         ) {
-            let blur2_bg = make_blur_bg(blur1_view);
+            let blur2_bg = self.blur_fixed_bgs[0]
+                .clone()
+                .unwrap_or_else(|| self.build_blur_bind_group(device, blur1_view));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Blur2 Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2712,7 +2787,9 @@ impl VisualEffect for MilkDropEffect {
             self.blur_textures[2].as_ref(),
             self.blur_textures[1].as_ref(),
         ) {
-            let blur3_bg = make_blur_bg(blur2_view);
+            let blur3_bg = self.blur_fixed_bgs[1]
+                .clone()
+                .unwrap_or_else(|| self.build_blur_bind_group(device, blur2_view));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Blur3 Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2904,5 +2981,209 @@ mod tests {
         assert!(blur[0].is_none());
         assert!(blur[1].is_none());
         assert!(blur[2].is_none());
+    }
+
+    // ── Device-backed tests: dual-phase bind group cache ────────────────
+
+    /// Minimal warp/composite fragment source: enough for the pipelines and
+    /// graph to build headlessly without any preset equations.
+    const MINIMAL_FS_WGSL: &str = r#"
+        @fragment
+        fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+            return vec4<f32>(uv, 0.0, 1.0);
+        }
+    "#;
+
+    fn test_device() -> &'static (wgpu::Device, wgpu::Queue) {
+        static DEVICE: std::sync::OnceLock<(wgpu::Device, wgpu::Queue)> =
+            std::sync::OnceLock::new();
+        DEVICE.get_or_init(|| {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::all(),
+                flags: wgpu::InstanceFlags::default(),
+                memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+                backend_options: wgpu::BackendOptions::default(),
+                display: None,
+            });
+            let adapter = pollster::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            )
+            .expect("GPU adapter for bind-group cache tests");
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("device for bind-group cache tests")
+        })
+    }
+
+    fn device_effect() -> (MilkDropEffect, &'static wgpu::Device, &'static wgpu::Queue) {
+        let (device, queue) = test_device();
+        // A single process-global device mirrors production (one renderer
+        // device), so the shared noise/rand statics behave identically and
+        // no cross-instance resource handles can appear in parallel tests.
+        let empty: Vec<String> = vec![];
+        let empty4: [Vec<String>; 4] = [vec![], vec![], vec![], vec![]];
+        let me = MathEngine::new(
+            &empty,
+            &empty,
+            &empty,
+            &empty4,
+            &empty4,
+            &empty4,
+            &empty4,
+            &empty4,
+            HashMap::new(),
+        );
+        let mut effect = MilkDropEffect::new(
+            "bg-cache-test",
+            me,
+            Some(MINIMAL_FS_WGSL.to_string()),
+            Some(MINIMAL_FS_WGSL.to_string()),
+            None,
+            false,
+        );
+        let config = RenderConfig {
+            width: 64,
+            height: 48,
+            grid_width: 32,
+            grid_height: 24,
+            texture_format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            transition_speed: crate::renderer::TransitionSpeed::Standard,
+            grid_refresh_rate: 1,
+            enable_profiling: false,
+        };
+        effect.init(device, &config);
+        (effect, device, queue)
+    }
+
+    /// One texture per bind_textures slot, mirroring the stage's stable
+    /// per-frame view handles (audio/fft/wave/feedback/intermediate).
+    fn slot_views(device: &wgpu::Device) -> Vec<wgpu::TextureView> {
+        (0..5)
+            .map(|n| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(&format!("cache test slot {n}")),
+                        size: wgpu::Extent3d {
+                            width: 4,
+                            height: 4,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            })
+            .collect()
+    }
+
+    /// Simulate one stage frame: flip the graph's feedback phase (mirrors
+    /// update()) then rebind (mirrors the stage's per-frame bind_textures).
+    fn frame_bind(effect: &mut MilkDropEffect, device: &wgpu::Device, views: &[wgpu::TextureView]) {
+        for swapped in effect
+            .render_graph
+            .feedback_swapped
+            .borrow_mut()
+            .values_mut()
+        {
+            *swapped = !*swapped;
+        }
+        effect.bind_textures(
+            device, &views[0], &views[1], &views[2], &views[3], &views[4],
+        );
+    }
+
+    #[test]
+    fn bind_group_cache_rebuilt_once_per_dirty_epoch() {
+        let (mut effect, device, _queue) = device_effect();
+        let views = slot_views(device);
+
+        // Frame 1: dirty from init() → full dual-phase rebuild.
+        frame_bind(&mut effect, device, &views);
+        assert_eq!(
+            effect.bg_cache_rebuilds, 1,
+            "first rebind must populate the cache"
+        );
+        assert_eq!(
+            effect.node_bg_cache.len(),
+            4,
+            "expected cached variants for Warp / Video Echo / Border / Composite"
+        );
+        for entry in &effect.node_bg_cache {
+            assert!(
+                entry.variants[0].is_some(),
+                "{}: phase-false variant missing",
+                entry.node_name
+            );
+            assert!(
+                entry.variants[1].is_some(),
+                "{}: phase-true variant missing",
+                entry.node_name
+            );
+        }
+
+        // Frame 2: rebind with the flipped phase must NOT rebuild.
+        frame_bind(&mut effect, device, &views);
+        assert_eq!(
+            effect.bg_cache_rebuilds, 1,
+            "per-frame rebinds must select cached variants, not rebuild"
+        );
+        // And every bind-group-needing node got an assigned bind group.
+        for node in &effect.render_graph.nodes {
+            if node.name == "Decay Pass" || node.name == "Geometry Pass" {
+                continue;
+            }
+            assert!(
+                node.bind_group.is_some(),
+                "{}: bind group missing after rebind",
+                node.name
+            );
+        }
+
+        // Forcing dirty (e.g. bind_audio_texture) must rebuild exactly once.
+        effect.bind_groups_dirty = true;
+        frame_bind(&mut effect, device, &views);
+        assert_eq!(
+            effect.bg_cache_rebuilds, 2,
+            "dirty epoch must rebuild the cache"
+        );
+    }
+
+    #[test]
+    fn blur_bind_groups_cached_per_phase() {
+        let (mut effect, device, _queue) = device_effect();
+        let views = slot_views(device);
+
+        frame_bind(&mut effect, device, &views);
+        assert!(
+            effect.blur_bg_variants[0].is_some() && effect.blur_bg_variants[1].is_some(),
+            "blur1 needs both feedback-phase variants"
+        );
+        assert!(
+            effect.blur_fixed_bgs[0].is_some() && effect.blur_fixed_bgs[1].is_some(),
+            "blur2/blur3 sources are phase-independent and must be cached once"
+        );
+
+        // Rebinding without dirty must not invalidate the blur cache.
+        frame_bind(&mut effect, device, &views);
+        assert!(effect.blur_bg_variants[0].is_some() && effect.blur_fixed_bgs[0].is_some());
+    }
+
+    #[test]
+    fn geometry_vertex_buffer_matches_grid_capacity() {
+        let (effect, _device, _queue) = device_effect();
+        let buf = effect
+            .geom_vertex_buffer
+            .as_ref()
+            .expect("CPU-path geometry vertex buffer set in init()");
+        // GeometryVertex = pos(2) + color(4) + uv(2) = 8 floats.
+        assert_eq!(
+            buf.size(),
+            65536 * std::mem::size_of::<GeometryVertex>() as u64,
+            "geometry vertex buffer must hold the full 65536-vertex stream"
+        );
+        assert!(buf.usage().contains(wgpu::BufferUsages::VERTEX));
     }
 }

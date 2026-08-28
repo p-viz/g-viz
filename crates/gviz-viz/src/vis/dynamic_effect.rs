@@ -5,7 +5,7 @@ use super::milkdrop_effect::MilkDropEffect;
 use super::shadertoy_effect::{ChannelClass, ShaderToyEffect};
 use super::wgsl_effect::WgslEffect;
 use crate::fft::features::AudioFeatures;
-use crate::renderer::{NodeInput, RenderConfig, RenderGraph, RenderGraphDraw};
+use crate::renderer::{NodeInput, RenderConfig, RenderGraph, RenderGraphDraw, RenderGraphNode};
 use crate::shaders::DynamicDrawCall;
 use crate::shaders::MathEngine;
 use crate::shaders::ShaderToyMetadata;
@@ -790,6 +790,35 @@ pub fn recreate_isf_bind_groups(
 
 /// Recreate bind groups for MilkDrop render graph nodes. `feedback_view`
 /// refreshes the geometry pipelines' texture group when provided.
+/// Cached dual-phase bind group for one render-graph node. `variants[s]`
+/// holds the bind group built while the graph's feedback phase equalled `s`
+/// — i.e. exactly what a per-frame rebuild would have produced for that
+/// phase — so a rebind only selects the matching variant (an Arc clone)
+/// instead of rebuilding ~28 entries and reallocating descriptors.
+pub struct NodeBgVariantCache {
+    pub node_name: String,
+    pub variants: [Option<wgpu::BindGroup>; 2],
+}
+
+/// True for graph nodes that receive a bind group from the rebind path
+/// (Decay/Geometry drive their own bindings or none).
+fn node_needs_bind_group(node: &RenderGraphNode) -> bool {
+    node.name != "Decay Pass" && node.name != "Geometry Pass"
+}
+
+/// Phase (swap-state bit) a node's input view depends on.
+fn node_input_phase(
+    node: &RenderGraphNode,
+    phases: &std::collections::HashMap<String, bool>,
+) -> bool {
+    match node.inputs.first() {
+        Some(NodeInput::Texture(name)) | Some(NodeInput::Feedback(name)) => {
+            *phases.get(name).unwrap_or(&false)
+        }
+        _ => false,
+    }
+}
+
 pub fn recreate_milkdrop_bind_groups(
     effect: &mut MilkDropEffect,
     device: &wgpu::Device,
@@ -816,6 +845,10 @@ pub fn recreate_milkdrop_bind_groups(
     let md_buf = effect.milkdrop_uniform_buffer();
 
     // Geometry pipelines' feedback-texture group (textured shape fills).
+    // Rebuilt every rebind: the stage alternates its feedback/intermediate
+    // targets post-render, so the passed view changes identity per frame
+    // (two tiny entries — not worth a variant cache keyed on a foreign
+    // ping-pong).
     if let (Some(tex_bgl), Some(feedback_view)) = (effect.geom_tex_bgl(), feedback_view) {
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Geom Tex BG (rebind)"),
@@ -854,18 +887,37 @@ pub fn recreate_milkdrop_bind_groups(
         .first()
         .and_then(|o| o.as_ref().map(|(_, v)| v));
 
-    // Create bind groups in an immutable-borrow scope
-    let new_bgs: Vec<(usize, Option<wgpu::BindGroup>)> = {
-        let rg = effect.render_graph();
-        let swapped: std::collections::HashMap<String, bool> = rg.feedback_swapped.borrow().clone();
-        let mut bgs = Vec::new();
+    // Dual-phase cache. `phases` is the current swap snapshot; `inverted`
+    // flips every entry so the two builds cover both phase states.
+    let rg = effect.render_graph();
+    let needs_bg: Vec<usize> = rg
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| node_needs_bind_group(n))
+        .map(|(i, _)| i)
+        .collect();
+    let phases: std::collections::HashMap<String, bool> = rg.feedback_swapped.borrow().clone();
+    let inverted: std::collections::HashMap<String, bool> =
+        phases.iter().map(|(k, v)| (k.clone(), !v)).collect();
 
-        for (i, node) in rg.nodes.iter().enumerate() {
-            if node.name == "Decay Pass" || node.name == "Geometry Pass" {
-                bgs.push((i, None));
-                continue;
-            }
+    let cache_hit = !effect.bind_group_cache_dirty()
+        && effect.node_bg_cache().len() == needs_bg.len()
+        && needs_bg
+            .iter()
+            .zip(effect.node_bg_cache().iter())
+            .all(|(i, c)| rg.nodes[*i].name == c.node_name)
+        && effect
+            .node_bg_cache()
+            .iter()
+            .all(|c| c.variants.iter().all(|v| v.is_some()))
+        && effect.blur_bg_variants().iter().all(|v| v.is_some())
+        && effect.blur_fixed_bgs().iter().all(|v| v.is_some());
 
+    if !cache_hit {
+        let build_node_bg = |node: &RenderGraphNode,
+                             phase: &std::collections::HashMap<String, bool>|
+         -> wgpu::BindGroup {
             let mut entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -884,7 +936,7 @@ pub fn recreate_milkdrop_bind_groups(
                     _ => String::new(),
                 };
                 if let Some((v0, v1)) = rg.feedback_texture_views.get(&tex_name) {
-                    let sw = *swapped.get(&tex_name).unwrap_or(&false);
+                    let sw = *phase.get(&tex_name).unwrap_or(&false);
                     if is_fb {
                         if sw { v0 } else { v1 }
                     } else {
@@ -961,19 +1013,67 @@ pub fn recreate_milkdrop_bind_groups(
                 });
             }
 
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("{} Bind Group", node.name)),
                 layout: bgl,
                 entries: &entries,
-            });
-            bgs.push((i, Some(bg)));
-        }
-        bgs
-    };
+            })
+        };
 
-    let rg = effect.render_graph_mut();
-    for (i, bg) in new_bgs {
-        rg.nodes[i].bind_group = bg;
+        let mut cache = Vec::with_capacity(needs_bg.len());
+        for &i in &needs_bg {
+            let node = &rg.nodes[i];
+            let cur = node_input_phase(node, &phases);
+            let mut variants: [Option<wgpu::BindGroup>; 2] = [None, None];
+            variants[cur as usize] = Some(build_node_bg(node, &phases));
+            variants[!cur as usize] = Some(build_node_bg(node, &inverted));
+            cache.push(NodeBgVariantCache {
+                node_name: node.name.clone(),
+                variants,
+            });
+        }
+
+        // Blur chain: blur1's source ping-pongs between the graph's feedback
+        // textures with the phase (swapped → views.0); blur2/blur3 sample
+        // fixed blur-chain textures.
+        let mut blur_variants: [Option<wgpu::BindGroup>; 2] = [None, None];
+        if let Some((v0, v1)) = rg.feedback_texture_views.get("feedback") {
+            blur_variants[true as usize] = Some(effect.build_blur_bind_group(device, v0));
+            blur_variants[false as usize] = Some(effect.build_blur_bind_group(device, v1));
+        }
+        let blur_fixed: [Option<wgpu::BindGroup>; 2] = [
+            blur_views[0].map(|v| effect.build_blur_bind_group(device, v)),
+            blur_views[1].map(|v| effect.build_blur_bind_group(device, v)),
+        ];
+
+        effect.set_node_bg_cache(cache);
+        effect.set_blur_bg_cache(blur_variants, blur_fixed);
+        effect.record_bg_cache_rebuild();
+        effect.set_bind_group_cache_dirty(false);
+    }
+
+    // Assign the current-phase variant to each bind-group-needing node
+    // (Arc clones — no GPU object creation on this path).
+    let assignments: Vec<(usize, Option<wgpu::BindGroup>)> = {
+        let rg = effect.render_graph();
+        let mut out = Vec::with_capacity(effect.node_bg_cache().len());
+        for c in effect.node_bg_cache() {
+            let Some((idx, node)) = rg
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.name == c.node_name)
+            else {
+                continue;
+            };
+            let sw = node_input_phase(node, &phases) as usize;
+            out.push((idx, c.variants[sw].clone()));
+        }
+        out
+    };
+    let rg_mut = effect.render_graph_mut();
+    for (i, bg) in assignments {
+        rg_mut.nodes[i].bind_group = bg;
     }
 }
 

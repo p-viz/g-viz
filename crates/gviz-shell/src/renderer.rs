@@ -255,6 +255,11 @@ impl Renderer {
 
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
+        // Pump the device once per frame: wgpu only releases staging buffers
+        // from queue writes and deferred-destroyed resources (expired effect
+        // bindings, per-frame bind group churn) during a poll. Without this,
+        // VRAM grows monotonically to the driver's watermark (~2-3 GB).
+        self.device.poll(wgpu::PollType::Poll).ok();
         Ok(())
     }
 
