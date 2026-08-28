@@ -162,6 +162,10 @@ impl VisualEffect for ShaderToyEffect {
         &self.name
     }
 
+    fn shader_type(&self) -> &'static str {
+        "ShaderToy"
+    }
+
     fn init(&mut self, device: &wgpu::Device, config: &RenderConfig) {
         self.uniform_buffer = Some(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

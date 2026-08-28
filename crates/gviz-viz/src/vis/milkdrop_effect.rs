@@ -1084,6 +1084,10 @@ impl VisualEffect for MilkDropEffect {
         &self.name
     }
 
+    fn shader_type(&self) -> &'static str {
+        "MilkDrop"
+    }
+
     fn init(&mut self, device: &wgpu::Device, config: &RenderConfig) {
         self.device = Some(device.clone());
         let layout_entries =

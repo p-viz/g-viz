@@ -170,6 +170,18 @@ pub fn preset_suffix(preset_shuffle: bool, advance_off: bool) -> String {
     s
 }
 
+/// Prefix matching the active shader type: `"ISF: "`, `"MilkDrop: "`,
+/// `"ShaderToy: "`, `"WGSL: "`, or fallback `"Preset: "`.
+pub fn preset_prefix(shader_type: &str) -> &'static str {
+    match shader_type {
+        "ISF" => "ISF: ",
+        "MilkDrop" => "MilkDrop: ",
+        "ShaderToy" => "ShaderToy: ",
+        "WGSL" => "WGSL: ",
+        _ => "Preset: ",
+    }
+}
+
 /// mm:ss clock, `--:--` when the duration is unknown.
 pub fn format_duration(secs: Option<f64>) -> String {
     match secs {
@@ -307,7 +319,7 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
                 );
                 put(ui, preset_left, &text_take(&msg, max), WHITE);
             } else if !status.preset_name.is_empty() {
-                let prefix = "Preset: ";
+                let prefix = preset_prefix(&status.preset_type);
                 put(ui, preset_left, prefix, WHITE);
                 let prefix_end = preset_left + ui.calc_text_size(prefix)[0];
 
@@ -352,26 +364,27 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
             let suffix_px = ui.calc_text_size(&suffix)[0];
             let suffix_x = (w - HPAD_TOTAL_PX - suffix_px).max(audio_x);
 
-            let prefix = "Audio: ";
-            put(ui, audio_x, prefix, WHITE);
-            let prefix_end = audio_x + ui.calc_text_size(prefix)[0];
-
             let fields = labeled_fields(
                 &status.track_title,
                 &status.track_artist,
                 &status.track_album,
             );
-            let value = if fields.is_empty() {
+            let (prefix, value) = if fields.is_empty() {
                 // Filename fallback; "No metadata" when idle (t-viz parity).
-                if status.track.is_empty() {
+                let fallback = if status.track.is_empty() {
                     "No metadata".to_string()
                 } else {
                     status.track.clone()
-                }
+                };
+                ("Audio: ", fallback)
             } else {
                 let idx = cycle_index(fields.len(), info_time);
-                fields[idx].clone().1
+                let (p, ref v) = fields[idx];
+                (p, v.clone())
             };
+
+            put(ui, audio_x, prefix, WHITE);
+            let prefix_end = audio_x + ui.calc_text_size(prefix)[0];
 
             let middle_px = (suffix_x - prefix_end).max(sp_px);
             let value_px = ui.calc_text_size(&value)[0];
@@ -379,7 +392,7 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
                 let max = visible_chars(value.chars().count(), value_px, middle_px);
                 scroll_text(&value, max, info_time)
             } else {
-                value.clone()
+                value
             };
             put(ui, prefix_end, &shown, WHITE);
             put(ui, suffix_x, &suffix, WHITE);
@@ -527,5 +540,16 @@ mod tests {
             codec_suffix("SID", 44100, 0),
             "  SID  |  44100 Hz  |  Channels "
         );
+    }
+
+    #[test]
+    fn test_preset_prefix_mapping() {
+        assert_eq!(preset_prefix("ISF"), "ISF: ");
+        assert_eq!(preset_prefix("MilkDrop"), "MilkDrop: ");
+        assert_eq!(preset_prefix("ShaderToy"), "ShaderToy: ");
+        assert_eq!(preset_prefix("WGSL"), "WGSL: ");
+        assert_eq!(preset_prefix("Preset"), "Preset: ");
+        assert_eq!(preset_prefix(""), "Preset: ");
+        assert_eq!(preset_prefix("Unknown"), "Preset: ");
     }
 }

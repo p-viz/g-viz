@@ -67,6 +67,7 @@ pub struct PlaybackStatus {
     pub source: Source,
     /// Active preset info for the browser UI.
     pub preset_name: String,
+    pub preset_type: String,
     pub preset_index: usize,
     pub preset_count: usize,
     pub preset_names: Vec<String>,
@@ -1388,10 +1389,16 @@ impl Stage for VizStage {
                     status.elapsed = status.elapsed.min(dur);
                 }
             }
-            let (name, idx, count) = self.registry_owned(|reg| {
-                (reg.active_name().to_string(), reg.active_index(), reg.len())
+            let (name, ptype, idx, count) = self.registry_owned(|reg| {
+                (
+                    reg.active_name().to_string(),
+                    reg.active_shader_type().to_string(),
+                    reg.active_index(),
+                    reg.len(),
+                )
             });
             status.preset_name = name;
+            status.preset_type = ptype;
             status.preset_index = idx;
             status.preset_count = count;
             // Refresh the (potentially huge) name lists lazily: on length

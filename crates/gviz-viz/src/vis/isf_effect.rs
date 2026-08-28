@@ -104,6 +104,10 @@ impl VisualEffect for IsfEffect {
         &self.name
     }
 
+    fn shader_type(&self) -> &'static str {
+        "ISF"
+    }
+
     fn init(&mut self, device: &wgpu::Device, config: &RenderConfig) {
         let isf_buffer_size = isf_uniform::calculate_isf_buffer_size(&self.isf_metadata.inputs);
         let layout_entries = crate::vis::dynamic_effect::create_base_layout_entries(

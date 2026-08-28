@@ -81,6 +81,10 @@ impl VisualEffect for WgslEffect {
         &self.name
     }
 
+    fn shader_type(&self) -> &'static str {
+        "WGSL"
+    }
+
     fn init(&mut self, device: &wgpu::Device, config: &RenderConfig) {
         let layout_entries =
             crate::vis::dynamic_effect::create_base_layout_entries(true, false, false);

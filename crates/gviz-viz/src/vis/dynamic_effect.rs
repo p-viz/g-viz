@@ -1040,6 +1040,10 @@ impl VisualEffect for DynamicEffect {
         delegate_visual_effect!(self, name)
     }
 
+    fn shader_type(&self) -> &'static str {
+        delegate_visual_effect!(self, shader_type)
+    }
+
     fn init(&mut self, device: &wgpu::Device, config: &RenderConfig) {
         delegate_visual_effect!(self, init, device, config)
     }
