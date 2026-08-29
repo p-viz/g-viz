@@ -397,7 +397,7 @@ pub fn recreate_shadertoy_bind_groups(
                     match classes[n] {
                         ChannelClass::Cubemap => &dummy_cube,
                         ChannelClass::Volume => &dummy_volume,
-                        _ => &dummy_d2,
+                        _ => dummy_d2,
                     }
                 };
                 let mut entries = vec![

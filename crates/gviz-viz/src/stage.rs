@@ -1225,7 +1225,7 @@ impl VizStage {
         // Non-blocking: if the next preset isn't cached, defer and compile it in
         // the background instead of freezing the render thread.
         let interval = self.preset_state.preset_interval;
-        let has_pending = self.pending_transition.is_some() || self.transition.is_some();
+        let has_pending = self.has_pending_transition() || self.transition.is_some();
         if !has_pending
             && playing
             && !interval.is_zero()

@@ -421,6 +421,9 @@ pub fn read_shader_source(path: &Path) -> Result<ShaderSource, String> {
     })
 }
 
+type PerFrameModule = (String, Vec<f32>);
+type GeometryModule = (String, u32, bool, bool);
+
 /// Composes the P1 per-frame(+vertex) and P3 geometry compute modules for a
 /// parsed MilkDrop preset. Shared by fresh loads and cached-WGSL reloads so
 /// registry/prefetch reuse keeps both compute pipelines.
@@ -432,10 +435,7 @@ pub fn read_shader_source(path: &Path) -> Result<ShaderSource, String> {
 fn generate_milkdrop_compute_modules(
     preset: &super::milkdrop::MilkDropPreset,
     params: &std::collections::HashMap<String, f32>,
-) -> (
-    Option<(String, Vec<f32>)>,
-    Option<(String, u32, bool, bool)>,
-) {
+) -> (Option<PerFrameModule>, Option<GeometryModule>) {
     // P3: geometry compute module for custom shapes + custom waves. Wave
     // audio (binding 33) is uploaded per frame from the FFT snapshot when
     // the module is active.

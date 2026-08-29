@@ -384,7 +384,9 @@ impl AudioPlayer {
                         let exact_len = num_bytes - (num_bytes % 4);
 
                         let mut samples: Vec<f32> = data[..exact_len]
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
 
@@ -489,7 +491,9 @@ impl AudioPlayer {
                         let exact_len = num_bytes - (num_bytes % 4);
 
                         let mut samples: Vec<f32> = data[..exact_len]
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
 
