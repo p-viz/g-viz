@@ -208,8 +208,9 @@ pub fn read_shader_source(path: &Path) -> Result<ShaderSource, String> {
         .unwrap_or("unknown")
         .to_string();
 
-    let raw_content = fs::read_to_string(path)
+    let bytes = fs::read(path)
         .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let raw_content = String::from_utf8_lossy(&bytes).into_owned();
 
     let mut isf_metadata = None;
     let mut shadertoy_metadata = None;

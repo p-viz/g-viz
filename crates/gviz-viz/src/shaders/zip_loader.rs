@@ -15,10 +15,11 @@ pub fn read_zip_entry(zip_path: &Path, ext: &str) -> Result<(String, String), St
             .map_err(|e| format!("Failed to read zip entry: {}", e))?;
         let name = entry.name().to_string();
         if name.ends_with(ext) && !entry.is_dir() {
-            let mut content = String::new();
-            entry.read_to_string(&mut content).map_err(|e| {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(|e| {
                 format!("Failed to read {} from {}: {}", name, zip_path.display(), e)
             })?;
+            let content = String::from_utf8_lossy(&buf).into_owned();
             return Ok((name, content));
         }
     }

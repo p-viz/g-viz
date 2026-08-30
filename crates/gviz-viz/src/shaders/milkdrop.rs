@@ -193,8 +193,9 @@ impl MilkDropPreset {
 }
 
 pub fn parse_milk_file(path: &Path) -> Result<MilkDropPreset, String> {
-    let content = fs::read_to_string(path)
+    let bytes = fs::read(path)
         .map_err(|e| format!("Failed to read .milk file {}: {}", path.display(), e))?;
+    let content = String::from_utf8_lossy(&bytes);
 
     let mut preset = MilkDropPreset {
         path: path.to_path_buf(),
