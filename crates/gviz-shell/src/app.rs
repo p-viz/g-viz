@@ -81,12 +81,12 @@ pub struct KeyActions {
     pub quit: bool,
 }
 
-/// Keyboard hook: invoked for each non-repeat key press while ImGui is not
-/// capturing keyboard input (e.g. no text field focused). Receives the
-/// SDL keycode and modifier mask; returns requested shell actions. All
-/// application-level shortcuts live in the hook, mirroring how all widget
-/// handling lives in [`DrawUiFn`].
-pub type OnKeyFn = Box<dyn FnMut(sdl3::keyboard::Keycode, sdl3::keyboard::Mod) -> KeyActions>;
+/// Keyboard hook: invoked for key presses (including held-key repeats) while
+/// ImGui is not capturing keyboard input (e.g. no text field focused). Receives
+/// the SDL keycode, modifier mask, and repeat flag; returns requested shell
+/// actions. All application-level shortcuts live in the hook, mirroring how
+/// all widget handling lives in [`DrawUiFn`].
+pub type OnKeyFn = Box<dyn FnMut(sdl3::keyboard::Keycode, sdl3::keyboard::Mod, bool) -> KeyActions>;
 
 pub struct Application<S: Stage> {
     // --- dropped first (reference the window via raw handles) ---
@@ -244,7 +244,7 @@ impl<S: Stage> Application<S> {
                 if let Event::KeyDown {
                     keycode: Some(code),
                     keymod,
-                    repeat: false,
+                    repeat,
                     ..
                 } = event
                     && !self
@@ -252,7 +252,7 @@ impl<S: Stage> Application<S> {
                         .as_ref()
                         .is_some_and(|ctx| ctx.io().want_capture_keyboard())
                     && let Some(hook) = self.on_key.as_mut()
-                    && hook(code, keymod).quit
+                    && hook(code, keymod, repeat).quit
                 {
                     return Ok(());
                 }

@@ -138,6 +138,8 @@ fn apply_foundation_theme(imgui: &mut Context, content_scale: f32) {
     style.set_tab_rounding(6.0);
     style.set_window_border_size(1.0);
     style.set_frame_border_size(0.0);
+    style.set_window_title_align([0.5, 0.5]);
+    style.set_button_text_align([0.5, 0.5]);
 
     use dear_imgui_rs::StyleColor;
     style.set_color(StyleColor::WindowBg, [0.10, 0.11, 0.13, 0.95]);
@@ -146,12 +148,18 @@ fn apply_foundation_theme(imgui: &mut Context, content_scale: f32) {
     style.set_color(StyleColor::FrameBgActive, [0.28, 0.32, 0.39, 1.00]);
     style.set_color(StyleColor::TitleBg, [0.13, 0.15, 0.18, 1.00]);
     style.set_color(StyleColor::TitleBgActive, [0.16, 0.18, 0.21, 1.00]);
-    style.set_color(StyleColor::Button, [0.20, 0.40, 0.80, 1.00]);
-    style.set_color(StyleColor::ButtonHovered, [0.26, 0.48, 0.88, 1.00]);
-    style.set_color(StyleColor::ButtonActive, [0.16, 0.32, 0.68, 1.00]);
-    style.set_color(StyleColor::Header, [0.20, 0.40, 0.80, 0.55]);
-    style.set_color(StyleColor::HeaderHovered, [0.20, 0.40, 0.80, 0.80]);
-    style.set_color(StyleColor::HeaderActive, [0.20, 0.40, 0.80, 1.00]);
+    // Neon-sunset theme: hot pink / magenta buttons & headers with warm yellow accents
+    style.set_color(StyleColor::Button, [0.85, 0.20, 0.52, 1.00]);
+    style.set_color(StyleColor::ButtonHovered, [0.95, 0.28, 0.62, 1.00]);
+    style.set_color(StyleColor::ButtonActive, [0.75, 0.15, 0.45, 1.00]);
+    style.set_color(StyleColor::Header, [0.85, 0.20, 0.52, 0.55]);
+    style.set_color(StyleColor::HeaderHovered, [0.85, 0.20, 0.52, 0.80]);
+    style.set_color(StyleColor::HeaderActive, [0.85, 0.20, 0.52, 1.00]);
+    style.set_color(StyleColor::CheckMark, [1.00, 0.82, 0.20, 1.00]);
+    style.set_color(StyleColor::SliderGrab, [0.88, 0.22, 0.55, 1.00]);
+    style.set_color(StyleColor::SliderGrabActive, [0.98, 0.32, 0.66, 1.00]);
+    style.set_color(StyleColor::PlotHistogram, [1.00, 0.82, 0.20, 1.00]);
+    style.set_color(StyleColor::PlotHistogramHovered, [1.00, 0.88, 0.28, 1.00]);
 
     style.scale_all_sizes(content_scale);
     style.set_font_scale_dpi(content_scale);

@@ -112,6 +112,10 @@ struct OverlayState {
     info_time: f32,
     /// Pending preset directory selected via async folder dialog.
     pending_preset_dir: Option<String>,
+    /// Volume indicator popup state.
+    last_volume: f32,
+    volume_timer: f32,
+    volume_anim: f32,
 }
 
 fn advance_anim(val: &mut f32, target: f32, step: f32) {
@@ -210,12 +214,18 @@ fn handle_key_command(
         Command::VolumeUp => {
             let mut engine = shared.audio.lock().expect("audio engine poisoned");
             let v = engine.volume_up();
+            if let Ok(mut status) = shared.status.lock() {
+                status.volume = v;
+            }
             logger::info(format!("Volume: {:.0}%", v * 100.0));
             KeyActions::default()
         }
         Command::VolumeDown => {
             let mut engine = shared.audio.lock().expect("audio engine poisoned");
             let v = engine.volume_down();
+            if let Ok(mut status) = shared.status.lock() {
+                status.volume = v;
+            }
             logger::info(format!("Volume: {:.0}%", v * 100.0));
             KeyActions::default()
         }
@@ -255,7 +265,10 @@ fn handle_key_command(
 fn main() -> Result<()> {
     let shared = Shared {
         audio: Arc::new(Mutex::new(AudioEngine::new())),
-        status: Arc::new(Mutex::new(PlaybackStatus::default())),
+        status: Arc::new(Mutex::new(PlaybackStatus {
+            volume: 1.0,
+            ..PlaybackStatus::default()
+        })),
         settings: Arc::new(Mutex::new(StageSettings::default())),
         commands: Arc::new(Mutex::new(StageCommands::default())),
     };
@@ -268,6 +281,9 @@ fn main() -> Result<()> {
         settings_anim: 0.0,
         info_time: 0.0,
         pending_preset_dir: None,
+        last_volume: 1.0,
+        volume_timer: 0.0,
+        volume_anim: 0.0,
     }));
 
     let draw_shared = shared.clone();
@@ -315,10 +331,36 @@ fn main() -> Result<()> {
             let info_bar_top = disp_h - margin - inner_h;
             let panel_h = (info_bar_top - panel_top - margin).max(120.0);
 
+            // Volume indicator logic: track changes and trigger 1.5s pop-up
+            let current_vol = status_snapshot.volume;
+            if (current_vol - state.last_volume).abs() > 0.001 {
+                state.last_volume = current_vol;
+                state.volume_timer = 1.5;
+            }
+            if state.volume_timer > 0.0 {
+                state.volume_timer = (state.volume_timer - delta).max(0.0);
+            }
+            let target_vol = if state.volume_timer > 0.0 { 1.0 } else { 0.0 };
+            advance_anim(&mut state.volume_anim, target_vol, delta * 5.0);
+
             // Info bar animates from bottom edge
             if state.info_bar_anim > 0.001 {
                 state.info_time += delta;
                 info_bar::draw_info_bar(ui, &status_snapshot, state.info_time, state.info_bar_anim);
+            }
+
+            // Volume indicator pop-up (placed centrally above info-bar, in-line with panel bottom)
+            if state.volume_anim > 0.001 {
+                let vol_w = disp_w * 0.25;
+                let vol_x = (disp_w - vol_w) * 0.5;
+                let vol_y = panel_top + panel_h - inner_h;
+                draw_volume_indicator(
+                    ui,
+                    current_vol,
+                    state.volume_anim,
+                    [vol_x, vol_y],
+                    [vol_w, inner_h],
+                );
             }
 
             // Media & Presets element ("g-viz") animates from left edge
@@ -491,13 +533,15 @@ fn main() -> Result<()> {
     app.set_on_file_drop(on_drop);
 
     // Keyboard shortcuts (t-viz keymap parity) drive the same command
-    // channel as the UI buttons.
+    // channel as the UI buttons. Audio volume/seek inputs repeat when held.
     let key_shared = shared.clone();
     let key_overlay = Arc::clone(&overlay);
-    app.set_on_key(Box::new(move |code, mods| {
+    app.set_on_key(Box::new(move |code, mods, repeat| {
         match keys::map_key(code, mods) {
-            Some(cmd) => handle_key_command(&key_shared, &key_overlay, cmd),
-            None => KeyActions::default(),
+            Some(cmd) if !repeat || cmd.allows_repeat() => {
+                handle_key_command(&key_shared, &key_overlay, cmd)
+            }
+            _ => KeyActions::default(),
         }
     }));
 
@@ -505,6 +549,122 @@ fn main() -> Result<()> {
     // Ordered teardown regardless of loop outcome.
     app.shutdown();
     result
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for centered UI elements
+// ---------------------------------------------------------------------------
+
+fn centered_text(ui: &Ui, text: impl AsRef<str>) {
+    let s = text.as_ref();
+    let avail_w = ui.content_region_avail()[0];
+    let text_w = ui.calc_text_size(s)[0];
+    let offset = ((avail_w - text_w) * 0.5).max(0.0);
+    if offset > 0.0 {
+        let pos = ui.cursor_pos();
+        ui.set_cursor_pos([pos[0] + offset, pos[1]]);
+    }
+    ui.text(s);
+}
+
+fn centered_section_header(ui: &Ui, title: &str) {
+    centered_text(ui, title);
+    ui.separator();
+}
+
+fn draw_input_button(ui: &Ui, label: &str, is_selected: bool, size: [f32; 2]) -> bool {
+    if is_selected {
+        let _c1 = ui.push_style_color(dear_imgui_rs::StyleColor::Button, [0.85, 0.20, 0.52, 1.00]);
+        let _c2 = ui.push_style_color(
+            dear_imgui_rs::StyleColor::ButtonHovered,
+            [0.95, 0.28, 0.62, 1.00],
+        );
+        let _c3 = ui.push_style_color(
+            dear_imgui_rs::StyleColor::ButtonActive,
+            [0.75, 0.15, 0.45, 1.00],
+        );
+        ui.button_with_size(label, size)
+    } else {
+        let _c1 = ui.push_style_color(dear_imgui_rs::StyleColor::Button, [0.12, 0.14, 0.17, 0.70]);
+        let _c2 = ui.push_style_color(
+            dear_imgui_rs::StyleColor::ButtonHovered,
+            [0.18, 0.22, 0.28, 0.90],
+        );
+        let _c3 = ui.push_style_color(
+            dear_imgui_rs::StyleColor::ButtonActive,
+            [0.14, 0.17, 0.22, 1.00],
+        );
+        let _c4 = ui.push_style_color(dear_imgui_rs::StyleColor::Text, [0.60, 0.62, 0.68, 1.00]);
+        ui.button_with_size(label, size)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Volume Indicator Pop-up (matching info-bar styling and height)
+// ---------------------------------------------------------------------------
+
+fn draw_volume_indicator(ui: &Ui, volume: f32, anim_progress: f32, pos: [f32; 2], size: [f32; 2]) {
+    if anim_progress <= 0.001 {
+        return;
+    }
+    let eased = ease_out_cubic(anim_progress);
+
+    ui.window("##volume_indicator")
+        .flags(
+            WindowFlags::NO_DECORATION
+                | WindowFlags::NO_MOVE
+                | WindowFlags::NO_SAVED_SETTINGS
+                | WindowFlags::NO_FOCUS_ON_APPEARING
+                | WindowFlags::NO_NAV
+                | WindowFlags::NO_MOUSE_INPUTS,
+        )
+        .position(pos, Condition::Always)
+        .size(size, Condition::Always)
+        .bg_alpha(0.65 * eased)
+        .build(|| {
+            let [w, _h] = ui.content_region_avail();
+            let start_pos = ui.cursor_start_pos();
+            let y = start_pos[1];
+            let sp_px = ui.calc_text_size(" ")[0];
+
+            let left_label = "Volume:";
+            let label_w = ui.calc_text_size(left_label)[0];
+
+            let pct_text = format!("{:.0}%", (volume * 100.0).round());
+            let pct_w = ui.calc_text_size(&pct_text)[0];
+
+            let left_x = sp_px * 2.0;
+            let right_x = (w - pct_w - sp_px).max(left_x + label_w + sp_px * 4.0);
+
+            // Draw "Volume:"
+            ui.set_cursor_pos([left_x, y]);
+            ui.text_colored([0.70, 0.70, 0.72, eased], left_label);
+
+            // Draw Percentage on the right in neon sunset yellow
+            ui.set_cursor_pos([right_x, y]);
+            ui.text_colored([1.00, 0.82, 0.20, eased], &pct_text);
+
+            // Draw horizontal progress bar in the middle with neon sunset yellow fill
+            let bar_left = left_x + label_w + sp_px * 2.0;
+            let bar_right = right_x - sp_px * 2.0;
+            let bar_w = (bar_right - bar_left).max(10.0);
+            let bar_h = (ui.text_line_height() * 0.50).clamp(4.0, 8.0);
+            let bar_y = y + (ui.text_line_height() - bar_h) * 0.5;
+
+            ui.set_cursor_pos([bar_left, bar_y]);
+            let _c1 = ui.push_style_color(
+                dear_imgui_rs::StyleColor::PlotHistogram,
+                [1.00, 0.82, 0.20, eased],
+            );
+            let _c2 = ui.push_style_color(
+                dear_imgui_rs::StyleColor::FrameBg,
+                [0.14, 0.16, 0.20, 0.85 * eased],
+            );
+            ui.progress_bar(volume.clamp(0.0, 1.0))
+                .size([bar_w, bar_h])
+                .overlay_text("")
+                .build();
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -532,147 +692,60 @@ fn draw_media_presets_window(
         .size(size, Condition::Always)
         .bg_alpha(0.85)
         .build(|| {
-            // ---- Media section ----------------------------------------
-            ui.text("Media");
-            ui.separator();
+            let avail_w = ui.content_region_avail()[0];
+            let spacing = ui.clone_style().item_spacing()[0];
 
-            if ui.button("Load File") {
-                let shared = shared.clone();
-                spawn_dialog(move || {
-                    let picked = rfd::FileDialog::new()
-                        .add_filter(
-                            "Media (audio / playlist)",
-                            &[
-                                "mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac", "mod", "xm",
-                                "s3m", "it", "sid", "m3u",
-                            ],
-                        )
-                        .set_title("Load media or playlist")
-                        .pick_file();
-                    match picked {
-                        Some(path) => {
-                            let path_str = path.to_string_lossy().to_string();
-                            if path
-                                .extension()
-                                .is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
-                            {
-                                let files = scan::parse_m3u(&path);
-                                if files.is_empty() {
-                                    logger::warning(format!(
-                                        "Playlist {} contained no playable entries",
-                                        path.display()
-                                    ));
-                                } else {
-                                    logger::info(format!(
-                                        "Queueing {} entries from playlist",
-                                        files.len()
-                                    ));
-                                    load_playlist(&shared, files, 0);
-                                }
-                            } else {
-                                load_and_play(&shared, &path_str);
-                            }
-                        }
-                        None => logger::debug("Load cancelled"),
-                    }
-                });
-            }
-            ui.same_line();
-            if ui.button("Load Folder") {
-                let shared = shared.clone();
-                spawn_dialog(move || {
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Load folder of media")
-                        .pick_folder();
-                    match picked {
-                        Some(dir) => {
-                            let files = scan::scan_audio_files(&dir, true);
-                            if files.is_empty() {
-                                logger::warning(format!(
-                                    "No supported audio files in {}",
-                                    dir.display()
-                                ));
-                            } else {
-                                logger::info(format!(
-                                    "Queueing {} file(s) from folder",
-                                    files.len()
-                                ));
-                                load_playlist(&shared, files, 0);
-                            }
-                        }
-                        None => logger::debug("Load Folder cancelled"),
-                    }
-                });
-            }
+            // ---- Input section ----------------------------------------
+            centered_section_header(ui, "Input");
 
-            if ui.button(if status.playing { "Pause" } else { "Play" }) {
-                let mut engine = shared.audio.lock().expect("audio engine poisoned");
-                if status.playing {
-                    engine.pause();
-                } else if let Err(e) = engine.play() {
-                    logger::warning(format!("Play failed: {e}"));
-                }
-            }
-            ui.same_line();
-            if ui.button("Stop") {
+            let is_loopback = status.source == Source::Loopback;
+            let is_mic = status.source == Source::Mic;
+            let is_media = !is_loopback && !is_mic;
+
+            let btn_w3 = ((avail_w - spacing * 2.0) / 3.0).floor();
+
+            if draw_input_button(ui, "Media##input", is_media, [btn_w3, 0.0]) && !is_media {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 engine.stop();
-            }
-
-            // Playlist transport + modes
-            if ui.button("|< Prev")
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.prev_track = true;
-            }
-            ui.same_line();
-            if ui.button("Next >|")
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.next_track = true;
+                if let Ok(mut status_lock) = shared.status.lock() {
+                    status_lock.source = Source::File;
+                    status_lock.playing = false;
+                    status_lock.track = String::new();
+                    status_lock.sample_rate = 0;
+                    status_lock.channels = 0;
+                    status_lock.codec = String::new();
+                    status_lock.elapsed = 0.0;
+                    status_lock.duration = None;
+                }
+                logger::info("Switched input to Media");
             }
             ui.same_line();
-            let shuf_label = if status.shuffle {
-                "Shuffle: On"
-            } else {
-                "Shuffle: Off"
-            };
-            if ui.button(shuf_label)
-                && let Ok(mut c) = shared.commands.lock()
+            if draw_input_button(ui, "Loopback##input", is_loopback, [btn_w3, 0.0]) && !is_loopback
             {
-                c.toggle_shuffle = true;
-            }
-            ui.same_line();
-            let repeat_label = match status.repeat_mode {
-                1 => "Repeat: All",
-                2 => "Repeat: One",
-                _ => "Repeat: Off",
-            };
-            if ui.button(repeat_label)
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.cycle_repeat = true;
-            }
-
-            // Volume slider
-            let mut vol = (status.volume * 100.0).round();
-            ui.slider_f32("Volume", &mut vol, 0.0, 100.0);
-            if ui.is_item_edited() {
-                let mut engine = shared.audio.lock().expect("audio engine poisoned");
-                engine.set_volume(vol / 100.0);
-            }
-
-            if ui.button("Loopback") {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 match engine.start_loopback() {
                     Ok(()) => {
                         logger::info("Loopback capture started");
-                        if let Ok(mut status) = shared.status.lock() {
-                            *status = PlaybackStatus {
+                        if let Ok(mut status_lock) = shared.status.lock() {
+                            *status_lock = PlaybackStatus {
                                 playing: true,
                                 source: Source::Loopback,
                                 track: "System Audio".to_string(),
                                 sample_rate: engine.sample_rate(),
+                                preset_name: status.preset_name.clone(),
+                                preset_type: status.preset_type.clone(),
+                                preset_index: status.preset_index,
+                                preset_count: status.preset_count,
+                                preset_names: status.preset_names.clone(),
+                                playlist: status.playlist.clone(),
+                                playlist_index: status.playlist_index,
+                                volume: status.volume,
+                                preset_repeat: status.preset_repeat,
+                                preset_shuffle: status.preset_shuffle,
+                                beat_cuts: status.beat_cuts,
+                                dev_mode_active: status.dev_mode_active,
+                                preset_root: status.preset_root.clone(),
+                                transition_speed: status.transition_speed,
                                 ..PlaybackStatus::default()
                             };
                         }
@@ -681,17 +754,31 @@ fn draw_media_presets_window(
                 }
             }
             ui.same_line();
-            if ui.button("Mic") {
+            if draw_input_button(ui, "Mic##input", is_mic, [btn_w3, 0.0]) && !is_mic {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 match engine.start_mic_input() {
                     Ok(()) => {
                         logger::info("Microphone capture started");
-                        if let Ok(mut status) = shared.status.lock() {
-                            *status = PlaybackStatus {
+                        if let Ok(mut status_lock) = shared.status.lock() {
+                            *status_lock = PlaybackStatus {
                                 playing: true,
                                 source: Source::Mic,
                                 track: "Microphone".to_string(),
                                 sample_rate: engine.sample_rate(),
+                                preset_name: status.preset_name.clone(),
+                                preset_type: status.preset_type.clone(),
+                                preset_index: status.preset_index,
+                                preset_count: status.preset_count,
+                                preset_names: status.preset_names.clone(),
+                                playlist: status.playlist.clone(),
+                                playlist_index: status.playlist_index,
+                                volume: status.volume,
+                                preset_repeat: status.preset_repeat,
+                                preset_shuffle: status.preset_shuffle,
+                                beat_cuts: status.beat_cuts,
+                                dev_mode_active: status.dev_mode_active,
+                                preset_root: status.preset_root.clone(),
+                                transition_speed: status.transition_speed,
                                 ..PlaybackStatus::default()
                             };
                         }
@@ -700,40 +787,189 @@ fn draw_media_presets_window(
                 }
             }
 
-            // Queue browser if non-empty
-            if !status.playlist.is_empty() {
-                ui.text(format!("Queue ({} tracks)", status.playlist.len()));
-                ui.list_box_config("##queue")
-                    .size([0.0, 90.0])
-                    .build(ui, || {
-                        for (i, track) in status.playlist.iter().enumerate() {
-                            let label = format!(
-                                "{}. {}",
-                                i + 1,
-                                std::path::Path::new(track)
-                                    .file_stem()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| track.clone())
-                            );
-                            let clicked = ui
-                                .selectable_config(label.as_str())
-                                .selected(i == status.playlist_index)
-                                .build();
-                            if clicked && let Ok(mut c) = shared.commands.lock() {
-                                c.playlist_play = Some(i);
+            ui.spacing();
+
+            // ---- Media section ----------------------------------------
+            centered_section_header(ui, "Media");
+
+            ui.with_disabled_if(!is_media, || {
+                let avail_w = ui.content_region_avail()[0];
+                let spacing = ui.clone_style().item_spacing()[0];
+                let btn_w2 = ((avail_w - spacing) * 0.5).floor();
+
+                if ui.button_with_size("Load File##media", [btn_w2, 0.0]) {
+                    let shared = shared.clone();
+                    spawn_dialog(move || {
+                        let picked = rfd::FileDialog::new()
+                            .add_filter(
+                                "Media (audio / playlist)",
+                                &[
+                                    "mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac", "mod", "xm",
+                                    "s3m", "it", "sid", "m3u",
+                                ],
+                            )
+                            .set_title("Load media or playlist")
+                            .pick_file();
+                        match picked {
+                            Some(path) => {
+                                let path_str = path.to_string_lossy().to_string();
+                                if path
+                                    .extension()
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
+                                {
+                                    let files = scan::parse_m3u(&path);
+                                    if files.is_empty() {
+                                        logger::warning(format!(
+                                            "Playlist {} contained no playable entries",
+                                            path.display()
+                                        ));
+                                    } else {
+                                        logger::info(format!(
+                                            "Queueing {} entries from playlist",
+                                            files.len()
+                                        ));
+                                        load_playlist(&shared, files, 0);
+                                    }
+                                } else {
+                                    load_and_play(&shared, &path_str);
+                                }
                             }
+                            None => logger::debug("Load cancelled"),
                         }
                     });
-            }
+                }
+                ui.same_line();
+                if ui.button_with_size("Load Folder##media", [btn_w2, 0.0]) {
+                    let shared = shared.clone();
+                    spawn_dialog(move || {
+                        let picked = rfd::FileDialog::new()
+                            .set_title("Load folder of media")
+                            .pick_folder();
+                        match picked {
+                            Some(dir) => {
+                                let files = scan::scan_audio_files(&dir, true);
+                                if files.is_empty() {
+                                    logger::warning(format!(
+                                        "No supported audio files in {}",
+                                        dir.display()
+                                    ));
+                                } else {
+                                    logger::info(format!(
+                                        "Queueing {} file(s) from folder",
+                                        files.len()
+                                    ));
+                                    load_playlist(&shared, files, 0);
+                                }
+                            }
+                            None => logger::debug("Load Folder cancelled"),
+                        }
+                    });
+                }
+
+                // Transport row: Play/Pause, Stop, Prev, Next
+                let btn_w4 = ((avail_w - spacing * 3.0) / 4.0).floor();
+                let play_label = if status.playing {
+                    "Pause##media"
+                } else {
+                    "Play##media"
+                };
+                if ui.button_with_size(play_label, [btn_w4, 0.0]) {
+                    let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                    if status.playing {
+                        engine.pause();
+                    } else if let Err(e) = engine.play() {
+                        logger::warning(format!("Play failed: {e}"));
+                    }
+                }
+                ui.same_line();
+                if ui.button_with_size("Stop##media", [btn_w4, 0.0]) {
+                    let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                    engine.stop();
+                }
+                ui.same_line();
+                if ui.button_with_size("|< Prev##media", [btn_w4, 0.0])
+                    && let Ok(mut c) = shared.commands.lock()
+                {
+                    c.prev_track = true;
+                }
+                ui.same_line();
+                if ui.button_with_size("Next >|##media", [btn_w4, 0.0])
+                    && let Ok(mut c) = shared.commands.lock()
+                {
+                    c.next_track = true;
+                }
+
+                // Modes row: Shuffle, Repeat
+                let shuf_label = if status.shuffle {
+                    "Shuffle: On##media_shuffle"
+                } else {
+                    "Shuffle: Off##media_shuffle"
+                };
+                if ui.button_with_size(shuf_label, [btn_w2, 0.0])
+                    && let Ok(mut c) = shared.commands.lock()
+                {
+                    c.toggle_shuffle = true;
+                }
+                ui.same_line();
+                let repeat_label = match status.repeat_mode {
+                    1 => "Repeat: All##media_repeat",
+                    2 => "Repeat: One##media_repeat",
+                    _ => "Repeat: Off##media_repeat",
+                };
+                if ui.button_with_size(repeat_label, [btn_w2, 0.0])
+                    && let Ok(mut c) = shared.commands.lock()
+                {
+                    c.cycle_repeat = true;
+                }
+
+                // Volume slider with title above
+                centered_text(ui, "Volume");
+                ui.set_next_item_width(-1.0);
+                let mut vol = (status.volume * 100.0).round();
+                ui.slider_f32("##volume", &mut vol, 0.0, 100.0);
+                if ui.is_item_edited() {
+                    let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                    engine.set_volume(vol / 100.0);
+                    if let Ok(mut status_lock) = shared.status.lock() {
+                        status_lock.volume = vol / 100.0;
+                    }
+                }
+
+                // Queue browser if non-empty
+                if !status.playlist.is_empty() {
+                    centered_text(ui, format!("Queue ({} tracks)", status.playlist.len()));
+                    ui.list_box_config("##queue")
+                        .size([0.0, 90.0])
+                        .build(ui, || {
+                            for (i, track) in status.playlist.iter().enumerate() {
+                                let label = format!(
+                                    "{}. {}",
+                                    i + 1,
+                                    std::path::Path::new(track)
+                                        .file_stem()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| track.clone())
+                                );
+                                let clicked = ui
+                                    .selectable_config(label.as_str())
+                                    .selected(i == status.playlist_index)
+                                    .build();
+                                if clicked && let Ok(mut c) = shared.commands.lock() {
+                                    c.playlist_play = Some(i);
+                                }
+                            }
+                        });
+                }
+            });
 
             ui.spacing();
-            ui.separator();
 
             // ---- Presets section --------------------------------------
-            ui.text("Presets");
-            ui.separator();
+            centered_section_header(ui, "Presets");
 
-            if ui.button("Open File") {
+            let btn_w2 = ((avail_w - spacing) * 0.5).floor();
+
+            if ui.button_with_size("Open File##presets", [btn_w2, 0.0]) {
                 let shared = shared.clone();
                 spawn_dialog(move || {
                     let picked = rfd::FileDialog::new()
@@ -751,7 +987,7 @@ fn draw_media_presets_window(
                 });
             }
             ui.same_line();
-            if ui.button("Open Folder") {
+            if ui.button_with_size("Open Folder##presets", [btn_w2, 0.0]) {
                 let shared = shared.clone();
                 let overlay = Arc::clone(overlay);
                 spawn_dialog(move || {
@@ -773,7 +1009,7 @@ fn draw_media_presets_window(
                 });
             }
 
-            ui.text_wrapped(format!(
+            let active_str = format!(
                 "Active ({} of {}): {}",
                 status.preset_index + 1,
                 status.preset_count.max(1),
@@ -782,23 +1018,24 @@ fn draw_media_presets_window(
                 } else {
                     &status.preset_name
                 }
-            ));
+            );
+            centered_text(ui, active_str);
 
-            if ui.button("< Prev Preset")
+            if ui.button_with_size("< Prev Preset##presets", [btn_w2, 0.0])
                 && let Ok(mut commands) = shared.commands.lock()
             {
                 commands.preset_dir -= 1;
             }
             ui.same_line();
-            if ui.button("Next Preset >")
+            if ui.button_with_size("Next Preset >##presets", [btn_w2, 0.0])
                 && let Ok(mut commands) = shared.commands.lock()
             {
                 commands.preset_dir += 1;
             }
 
-            // Preset browser list box
+            // Preset browser list box (5 items matching media queue: 90.0 height)
             ui.list_box_config("##presets")
-                .size([0.0, 110.0])
+                .size([0.0, 90.0])
                 .build(ui, || {
                     for (i, name) in status.preset_names.iter().enumerate() {
                         let clicked = ui
@@ -816,14 +1053,23 @@ fn draw_media_presets_window(
                 ui.text_wrapped(err);
             }
 
-            ui.text(format!("Advance: {}", status.preset_repeat));
-            if ui.button("Cycle Advance Mode")
+            let adv_label = if status.preset_repeat == "Off" {
+                "Advance: Off##preset_advance"
+            } else {
+                "Advance: On##preset_advance"
+            };
+            if ui.button_with_size(adv_label, [btn_w2, 0.0])
                 && let Ok(mut c) = shared.commands.lock()
             {
                 c.cycle_preset_repeat = true;
             }
             ui.same_line();
-            if ui.button("Preset Shuffle")
+            let shuf_label = if status.preset_shuffle {
+                "Shuffle: On##preset_shuffle"
+            } else {
+                "Shuffle: Off##preset_shuffle"
+            };
+            if ui.button_with_size(shuf_label, [btn_w2, 0.0])
                 && let Ok(mut c) = shared.commands.lock()
             {
                 c.toggle_preset_shuffle = true;
@@ -860,17 +1106,22 @@ fn draw_settings_window(
         .size(size, Condition::Always)
         .bg_alpha(0.85)
         .build(|| {
-            // ---- Presets & Transitions --------------------------------
-            ui.text("Presets & Transitions");
-            ui.separator();
+            let avail_w = ui.content_region_avail()[0];
+            let spacing = ui.clone_style().item_spacing()[0];
+            let btn_w2 = ((avail_w - spacing) * 0.5).floor();
 
+            // ---- Presets & Transitions --------------------------------
+            centered_section_header(ui, "Presets & Transitions");
+
+            centered_text(ui, "Transition Speed");
             const TS_ITEMS: [&str; 4] = ["Slow", "Standard", "Fast", "Random"];
             let ts_selected = TS_ITEMS
                 .iter()
                 .position(|s| *s == status.transition_speed)
                 .unwrap_or(3);
             let mut ts = ts_selected;
-            if ui.combo("Transition Speed", &mut ts, &TS_ITEMS, |item: &&str| {
+            ui.set_next_item_width(-1.0);
+            if ui.combo("##transition_speed", &mut ts, &TS_ITEMS, |item: &&str| {
                 std::borrow::Cow::from(*item)
             }) {
                 let value = TS_ITEMS[ts].to_lowercase();
@@ -880,15 +1131,17 @@ fn draw_settings_window(
                 actions.transition_speed = Some(value);
             }
 
+            centered_text(ui, "Advance Interval");
             let mut interval = (config.preset_interval as i32).clamp(5, 120);
-            if ui.slider_i32("Advance Interval", &mut interval, 5, 120) {
+            ui.set_next_item_width(-1.0);
+            if ui.slider_i32("##advance_interval", &mut interval, 5, 120) {
                 actions.preset_interval = Some(interval as u64);
                 if let Ok(mut settings) = shared.settings.lock() {
                     settings.preset_interval_secs = interval as u64;
                 }
             }
 
-            if ui.button(format!("Beat Cuts: {}", status.beat_cuts))
+            if ui.button_with_size(format!("Beat Cuts: {}", status.beat_cuts), [btn_w2, 0.0])
                 && let Ok(mut c) = shared.commands.lock()
             {
                 c.beat_mode_set = Some(match status.beat_cuts {
@@ -903,7 +1156,7 @@ fn draw_settings_window(
             } else {
                 "Hot Reload: Off"
             };
-            if ui.button(dev_label) {
+            if ui.button_with_size(dev_label, [btn_w2, 0.0]) {
                 if let Ok(mut c) = shared.commands.lock() {
                     c.toggle_dev_mode = true;
                 }
@@ -912,21 +1165,26 @@ fn draw_settings_window(
 
             ui.spacing();
             // ---- Display & Graphics -----------------------------------
-            ui.text("Display & Graphics");
-            ui.separator();
+            centered_section_header(ui, "Display & Graphics");
 
+            centered_text(ui, "VSync Mode");
             const VSYNC_ITEMS: [&str; 3] = [
                 "Standard VSync (FIFO)",
                 "Fast VSync (Mailbox)",
                 "VSync Off (Immediate)",
             ];
             let mut selected = (config.vsync_mode.clamp(0, VSYNC_ITEMS.len() as i32 - 1)) as usize;
-            if ui.combo("VSync Mode", &mut selected, &VSYNC_ITEMS, |item: &&str| {
-                std::borrow::Cow::from(*item)
-            }) {
+            ui.set_next_item_width(-1.0);
+            if ui.combo(
+                "##vsync_mode",
+                &mut selected,
+                &VSYNC_ITEMS,
+                |item: &&str| std::borrow::Cow::from(*item),
+            ) {
                 actions.vsync_mode = Some(selected as i32);
             }
 
+            centered_text(ui, "Target FPS");
             let max_fps = if refresh_hz > 0.0 {
                 (refresh_hz.round() as i32).max(30)
             } else {
@@ -938,21 +1196,23 @@ fn draw_settings_window(
             } else {
                 config.target_fps.clamp(MIN_FPS, max_fps)
             };
-            if ui.slider_i32("Target FPS Cap", &mut fps, MIN_FPS, max_fps) {
+            ui.set_next_item_width(-1.0);
+            if ui.slider_i32("##target_fps", &mut fps, MIN_FPS, max_fps) {
                 actions.target_fps = Some(fps);
             }
 
             if refresh_hz > 0.0 {
-                ui.text(format!("Display refresh: {refresh_hz:.1} Hz"));
+                centered_text(ui, format!("Display refresh: {refresh_hz:.1} Hz"));
             }
 
             ui.spacing();
             // ---- Audio & Analysis -------------------------------------
-            ui.text("Audio & Analysis");
-            ui.separator();
+            centered_section_header(ui, "Audio & Analysis");
 
+            centered_text(ui, "FFT Sensitivity");
             let mut sensitivity = config.sensitivity;
-            ui.slider_f32("FFT Sensitivity", &mut sensitivity, 0.1, 3.0);
+            ui.set_next_item_width(-1.0);
+            ui.slider_f32("##fft_sensitivity", &mut sensitivity, 0.1, 3.0);
             if ui.is_item_deactivated_after_edit() {
                 actions.sensitivity = Some(sensitivity);
                 if let Ok(mut settings) = shared.settings.lock() {
@@ -961,7 +1221,7 @@ fn draw_settings_window(
                 logger::info(format!("Sensitivity set to {sensitivity:.2}"));
             }
 
-            if ui.button("SID Songlengths DB") {
+            if ui.button_with_size("SID Songlengths DB", [avail_w, 0.0]) {
                 spawn_dialog(move || {
                     let picked = rfd::FileDialog::new()
                         .add_filter("Songlengths", &["txt", "dat"])
@@ -976,10 +1236,16 @@ fn draw_settings_window(
 
             ui.spacing();
             // ---- Diagnostics ------------------------------------------
-            ui.text("Diagnostics");
-            ui.separator();
+            centered_section_header(ui, "Diagnostics");
 
-            ui.checkbox("Debug Log Console", &mut state.show_log_console);
+            let chk_label = "Debug Log Console";
+            let chk_w = ui.frame_height() + spacing + ui.calc_text_size(chk_label)[0];
+            let offset = ((avail_w - chk_w) * 0.5).max(0.0);
+            if offset > 0.0 {
+                let pos = ui.cursor_pos();
+                ui.set_cursor_pos([pos[0] + offset, pos[1]]);
+            }
+            ui.checkbox(chk_label, &mut state.show_log_console);
         });
 }
 

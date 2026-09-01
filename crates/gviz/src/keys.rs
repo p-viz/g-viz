@@ -53,6 +53,16 @@ pub enum Command {
     PresetNext,
 }
 
+impl Command {
+    /// Returns true if this command can repeat when the key is held down.
+    pub fn allows_repeat(self) -> bool {
+        matches!(
+            self,
+            Command::VolumeUp | Command::VolumeDown | Command::SeekForward | Command::SeekBackward
+        )
+    }
+}
+
 fn plain(mods: Mod) -> bool {
     (mods & PLAIN_MASK).is_empty()
 }
@@ -210,5 +220,17 @@ mod tests {
         assert_eq!(map_key(Keycode::Z, NONE), None);
         assert_eq!(map_key(Keycode::Space, NONE), None);
         assert_eq!(map_key(Keycode::Return, NONE), None);
+    }
+
+    #[test]
+    fn repeat_allowances() {
+        assert!(Command::VolumeUp.allows_repeat());
+        assert!(Command::VolumeDown.allows_repeat());
+        assert!(Command::SeekForward.allows_repeat());
+        assert!(Command::SeekBackward.allows_repeat());
+        assert!(!Command::PlayPause.allows_repeat());
+        assert!(!Command::ToggleInfo.allows_repeat());
+        assert!(!Command::Quit.allows_repeat());
+        assert!(!Command::ToggleShuffle.allows_repeat());
     }
 }
