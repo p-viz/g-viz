@@ -80,6 +80,8 @@ pub struct PlaybackStatus {
     pub shuffle: bool,
     /// 0 = off, 1 = repeat all, 2 = repeat one.
     pub repeat_mode: u8,
+    /// Output volume level (0.0 to 1.0).
+    pub volume: f32,
     /// Preset auto-advance mode label: "Off" | "Sequential" | "Shuffle".
     pub preset_repeat: &'static str,
     /// Independent preset-shuffle flag (info-bar ` S` indicator).
@@ -111,6 +113,9 @@ pub struct StageCommands {
     pub cycle_repeat: bool,
     pub toggle_preset_shuffle: bool,
     pub cycle_preset_repeat: bool,
+    pub volume_up: bool,
+    pub volume_down: bool,
+    pub volume_set: Option<f32>,
     /// Rebuild the preset registry rooted at this directory.
     pub preset_root_set: Option<PathBuf>,
     /// Register additional preset files and activate the first one.
@@ -1049,6 +1054,9 @@ impl VizStage {
             cyc_rep,
             tog_pshuf,
             cyc_prep,
+            vol_up,
+            vol_down,
+            vol_set,
             root_set,
             presets_add,
             beat_set,
@@ -1070,12 +1078,26 @@ impl VizStage {
                 std::mem::take(&mut c.cycle_repeat),
                 std::mem::take(&mut c.toggle_preset_shuffle),
                 std::mem::take(&mut c.cycle_preset_repeat),
+                std::mem::take(&mut c.volume_up),
+                std::mem::take(&mut c.volume_down),
+                c.volume_set.take(),
                 c.preset_root_set.take(),
                 c.presets_add.take(),
                 c.beat_mode_set.take(),
                 std::mem::take(&mut c.toggle_dev_mode),
             )
         };
+        if let Some(v) = vol_set
+            && let Ok(mut e) = self.links.audio.lock()
+        {
+            e.set_volume(v);
+        }
+        if vol_up && let Ok(mut e) = self.links.audio.lock() {
+            e.volume_up();
+        }
+        if vol_down && let Ok(mut e) = self.links.audio.lock() {
+            e.volume_down();
+        }
         if let Some(files) = playlist_set {
             self.playlist.set_playlist(files);
             gviz_shell::logger::info(format!(
@@ -1417,6 +1439,7 @@ impl Stage for VizStage {
                 RepeatMode::RepeatAll => 1,
                 RepeatMode::RepeatOne => 2,
             };
+            status.volume = engine.volume();
             status.preset_repeat = match self.preset_state.preset_repeat_mode {
                 PresetRepeatMode::Off => "Off",
                 PresetRepeatMode::Sequential => "Sequential",

@@ -1,5 +1,5 @@
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -62,6 +62,7 @@ pub struct AudioPlayer {
     decode_handle: Option<thread::JoinHandle<()>>,
     track_meta: Option<TrackMeta>,
     pub track_ended: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
     parec_child: Option<std::process::Child>,
     loopback_handle: Option<thread::JoinHandle<()>>,
 }
@@ -114,6 +115,7 @@ impl AudioPlayer {
             decode_handle: None,
             track_meta: None,
             track_ended: Arc::new(AtomicBool::new(false)),
+            volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             parec_child: None,
             loopback_handle: None,
         }
@@ -161,6 +163,7 @@ impl AudioPlayer {
             decode_handle: None,
             track_meta,
             track_ended: Arc::new(AtomicBool::new(false)),
+            volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             parec_child: None,
             loopback_handle: None,
         })
@@ -693,6 +696,7 @@ impl AudioPlayer {
         let (stream, device_rate) = {
             let rb = self.ring_buffer.clone();
             let fft_prod_cb = self.fft_prod.clone();
+            let volume_cb = self.volume.clone();
             let cb = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 if let Ok(mut g) = rb.lock() {
                     let popped = g.pop_slice(data);
@@ -702,6 +706,10 @@ impl AudioPlayer {
                 }
                 if let Ok(mut prod) = fft_prod_cb.lock() {
                     let _ = prod.push_slice(data);
+                }
+                let vol = f32::from_bits(volume_cb.load(Ordering::Relaxed));
+                for sample in data.iter_mut() {
+                    *sample *= vol;
                 }
             };
             match device.build_output_stream::<f32, _, _>(&config, cb, on_error, None) {
@@ -722,6 +730,7 @@ impl AudioPlayer {
                     let dr = default_cfg.sample_rate;
                     let rb2 = self.ring_buffer.clone();
                     let fft_prod_cb2 = self.fft_prod.clone();
+                    let volume_cb2 = self.volume.clone();
                     let cb2 = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                         if let Ok(mut g) = rb2.lock() {
                             let popped = g.pop_slice(data);
@@ -731,6 +740,10 @@ impl AudioPlayer {
                         }
                         if let Ok(mut prod) = fft_prod_cb2.lock() {
                             let _ = prod.push_slice(data);
+                        }
+                        let vol = f32::from_bits(volume_cb2.load(Ordering::Relaxed));
+                        for sample in data.iter_mut() {
+                            *sample *= vol;
                         }
                     };
                     let s = device
@@ -1095,6 +1108,17 @@ impl AudioPlayer {
         self.track_meta.clone()
     }
 
+    /// Get current volume level (0.0 to 1.0).
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Relaxed))
+    }
+
+    /// Set volume level (clamped to 0.0 ..= 1.0).
+    pub fn set_volume(&mut self, volume: f32) {
+        let clamped = volume.clamp(0.0, 1.0);
+        self.volume.store(clamped.to_bits(), Ordering::Release);
+    }
+
     /// Seek playback to the specified target time and return the actual playback time reached.
     ///
     /// This will, if the decode thread is running, pause the decode thread and wait for its
@@ -1428,5 +1452,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_audio_player_volume() {
+        let loaded = create_loaded_audio();
+        let mut player = AudioPlayer::new(loaded, None).expect("failed to create AudioPlayer");
+        assert!((player.volume() - 1.0).abs() < f32::EPSILON);
+
+        player.set_volume(0.5);
+        assert!((player.volume() - 0.5).abs() < f32::EPSILON);
+
+        player.set_volume(1.5);
+        assert!((player.volume() - 1.0).abs() < f32::EPSILON);
+
+        player.set_volume(-0.5);
+        assert!((player.volume() - 0.0).abs() < f32::EPSILON);
     }
 }

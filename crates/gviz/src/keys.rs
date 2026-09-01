@@ -3,13 +3,16 @@
 //! the UI buttons/widgets and this keyboard set.
 //!
 //! Mapping (lowercase = audio/quit/info, uppercase = presets, as in t-viz):
-//! - `p` → play/pause            `s` → audio shuffle      `r` → audio repeat
-//! - `n` → next track            `b` → previous track
-//! - `[` → seek backward 5 s    `]` → seek forward 5 s
-//! - `i` → toggle info bar       `q` / `Ctrl-C` → quit
-//! - `S` → preset shuffle        `R` → preset advance-mode cycle
+//! - `p` / Media Play/Pause → play/pause
+//! - `-` / Media Vol Down → volume down
+//! - `=` / `+` / Media Vol Up → volume up
+//! - `s` → audio shuffle          `r` → audio repeat
+//! - `n` / Media Next → next track `b` / Media Prev → previous track
+//! - `[` → seek backward 5 s      `]` → seek forward 5 s
+//! - `i` → toggle info bar         `q` / `Ctrl-C` → quit
+//! - `S` → preset shuffle          `R` → preset advance-mode cycle
 //!   (t-viz's preset lock maps onto g-viz's Off/Sequential/Shuffle cycle)
-//! - `{` → previous preset      `}` → next preset
+//! - `{` → previous preset        `}` → next preset
 //!
 //! Deliberate deviation: t-viz also maps Left/Right arrows to seek ("keeping
 //! for now but expect to remove" per its own notes). In a GUI those keys drive
@@ -38,6 +41,8 @@ pub enum Command {
     SeekBackward,
     NextTrack,
     PreviousTrack,
+    VolumeUp,
+    VolumeDown,
     ToggleInfo,
     ToggleShuffle,
     ToggleRepeat,
@@ -63,10 +68,19 @@ pub fn map_key(code: Keycode, mods: Mod) -> Option<Command> {
         Keycode::C if mods.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) => Some(Command::Quit),
         // Audio transport + modes.
         Keycode::P if plain(mods) => Some(Command::PlayPause),
+        Keycode::MediaPlayPause | Keycode::MediaPlay | Keycode::MediaPause | Keycode::MediaStop => {
+            Some(Command::PlayPause)
+        }
+        Keycode::Minus | Keycode::KpMinus => Some(Command::VolumeDown),
+        Keycode::VolumeDown => Some(Command::VolumeDown),
+        Keycode::Equals | Keycode::Plus | Keycode::KpPlus => Some(Command::VolumeUp),
+        Keycode::VolumeUp => Some(Command::VolumeUp),
         Keycode::S if plain(mods) => Some(Command::ToggleShuffle),
         Keycode::R if plain(mods) => Some(Command::ToggleRepeat),
         Keycode::N if plain(mods) => Some(Command::NextTrack),
+        Keycode::MediaNextTrack | Keycode::MediaFastForward => Some(Command::NextTrack),
         Keycode::B if plain(mods) => Some(Command::PreviousTrack),
+        Keycode::MediaPreviousTrack | Keycode::MediaRewind => Some(Command::PreviousTrack),
         Keycode::LeftBracket if plain(mods) => Some(Command::SeekBackward),
         Keycode::RightBracket if plain(mods) => Some(Command::SeekForward),
         Keycode::I if plain(mods) => Some(Command::ToggleInfo),
@@ -104,7 +118,33 @@ mod tests {
             map_key(Keycode::RightBracket, NONE),
             Some(Command::SeekForward)
         );
+        assert_eq!(map_key(Keycode::Minus, NONE), Some(Command::VolumeDown));
+        assert_eq!(map_key(Keycode::Equals, NONE), Some(Command::VolumeUp));
         assert_eq!(map_key(Keycode::I, NONE), Some(Command::ToggleInfo));
+    }
+
+    #[test]
+    fn media_keys_map() {
+        assert_eq!(
+            map_key(Keycode::MediaPlayPause, NONE),
+            Some(Command::PlayPause)
+        );
+        assert_eq!(map_key(Keycode::MediaPlay, NONE), Some(Command::PlayPause));
+        assert_eq!(map_key(Keycode::MediaPause, NONE), Some(Command::PlayPause));
+        assert_eq!(map_key(Keycode::MediaStop, NONE), Some(Command::PlayPause));
+        assert_eq!(
+            map_key(Keycode::MediaNextTrack, NONE),
+            Some(Command::NextTrack)
+        );
+        assert_eq!(
+            map_key(Keycode::MediaPreviousTrack, NONE),
+            Some(Command::PreviousTrack)
+        );
+        assert_eq!(map_key(Keycode::VolumeUp, NONE), Some(Command::VolumeUp));
+        assert_eq!(
+            map_key(Keycode::VolumeDown, NONE),
+            Some(Command::VolumeDown)
+        );
     }
 
     #[test]
@@ -114,6 +154,8 @@ mod tests {
             map_key(Keycode::I, NUM | Mod::CAPSMOD),
             Some(Command::ToggleInfo)
         );
+        assert_eq!(map_key(Keycode::Minus, NUM), Some(Command::VolumeDown));
+        assert_eq!(map_key(Keycode::Equals, NUM), Some(Command::VolumeUp));
     }
 
     #[test]
