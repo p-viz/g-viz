@@ -138,6 +138,8 @@ fn apply_foundation_theme(imgui: &mut Context, content_scale: f32) {
     style.set_tab_rounding(6.0);
     style.set_window_border_size(1.0);
     style.set_frame_border_size(0.0);
+    style.set_window_title_align([0.5, 0.5]);
+    style.set_button_text_align([0.5, 0.5]);
 
     use dear_imgui_rs::StyleColor;
     style.set_color(StyleColor::WindowBg, [0.10, 0.11, 0.13, 0.95]);
