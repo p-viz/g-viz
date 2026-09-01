@@ -153,6 +153,18 @@ fn handle_key_command(
             seek_to(shared, elapsed - SEEK_STEP_SECS);
             KeyActions::default()
         }
+        Command::VolumeUp => {
+            let mut engine = shared.audio.lock().expect("audio engine poisoned");
+            let v = engine.volume_up();
+            logger::info(format!("Volume: {:.0}%", v * 100.0));
+            KeyActions::default()
+        }
+        Command::VolumeDown => {
+            let mut engine = shared.audio.lock().expect("audio engine poisoned");
+            let v = engine.volume_down();
+            logger::info(format!("Volume: {:.0}%", v * 100.0));
+            KeyActions::default()
+        }
         Command::ToggleInfo => {
             if let Ok(mut state) = overlay.lock() {
                 state.show_info_bar = !state.show_info_bar;
@@ -427,6 +439,14 @@ fn draw_transport_window(ui: &Ui, shared: &Shared, status: &PlaybackStatus) {
                 seek_to(shared, v as f64);
             }
 
+            // Volume slider — 0 % to 100 %.
+            let mut vol = (status.volume * 100.0).round();
+            ui.slider_f32("Volume", &mut vol, 0.0, 100.0);
+            if ui.is_item_edited() {
+                let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                engine.set_volume(vol / 100.0);
+            }
+
             if ui.button(if status.playing { "Pause" } else { "Play" }) {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 if status.playing {
@@ -627,7 +647,7 @@ fn draw_transport_window(ui: &Ui, shared: &Shared, status: &PlaybackStatus) {
             ui.separator();
             ui.text("Drop an audio file onto the window to play it.");
             ui.text_wrapped(
-                "Keys: p pause · s shuffle · r repeat · n/b track · [ ] seek \
+                "Keys: p pause · - / = volume · s shuffle · r repeat · n/b track · [ ] seek \
                  · S/R preset · { } preset · i info bar · q quit",
             );
         });

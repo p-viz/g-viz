@@ -29,9 +29,12 @@ pub struct AudioEngine {
     dummy_buffer: Arc<Mutex<HeapRb<f32>>>,
     _dummy_fft_prod: Arc<Mutex<HeapProd<f32>>>,
     dummy_fft_cons: Option<HeapCons<f32>>,
+    volume: f32,
 }
 
 impl AudioEngine {
+    pub const VOLUME_STEP: f32 = 0.05;
+
     /// Create a new empty AudioEngine.
     pub fn new() -> Self {
         let fft_rb = HeapRb::<f32>::new(4096);
@@ -42,6 +45,7 @@ impl AudioEngine {
             dummy_buffer: Arc::new(Mutex::new(HeapRb::<f32>::new(4096))),
             _dummy_fft_prod: Arc::new(Mutex::new(dummy_fft_prod)),
             dummy_fft_cons: Some(dummy_fft_cons),
+            volume: 1.0,
         }
     }
 
@@ -68,8 +72,9 @@ impl AudioEngine {
         let format = loaded.format.clone();
 
         // Create player from loaded audio (moves loaded into player)
-        let player =
+        let mut player =
             AudioPlayer::new(loaded, Some(meta)).map_err(|e| AudioError::Decode(e.to_string()))?;
+        player.set_volume(self.volume);
 
         self.player = Some(player);
 
@@ -268,10 +273,66 @@ impl AudioEngine {
     pub fn get_track_meta(&self) -> Option<crate::audio::TrackMeta> {
         self.player.as_ref().and_then(|p| p.get_track_meta())
     }
+
+    /// Get current volume level (0.0 to 1.0).
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    /// Set volume level (clamped to 0.0 ..= 1.0).
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if let Some(ref mut player) = self.player {
+            player.set_volume(self.volume);
+        }
+    }
+
+    /// Increase volume by `VOLUME_STEP` (0.05). Returns new volume.
+    pub fn volume_up(&mut self) -> f32 {
+        self.set_volume(self.volume + Self::VOLUME_STEP);
+        self.volume
+    }
+
+    /// Decrease volume by `VOLUME_STEP` (0.05). Returns new volume.
+    pub fn volume_down(&mut self) -> f32 {
+        self.set_volume(self.volume - Self::VOLUME_STEP);
+        self.volume
+    }
 }
 
 impl Default for AudioEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_audio_engine_volume_controls() {
+        let mut engine = AudioEngine::new();
+        assert!((engine.volume() - 1.0).abs() < f32::EPSILON);
+
+        // Volume up when at max should stay clamped at 1.0
+        let v = engine.volume_up();
+        assert!((v - 1.0).abs() < f32::EPSILON);
+
+        // Volume down steps by 0.05
+        let v = engine.volume_down();
+        assert!((v - 0.95).abs() < 1e-4);
+
+        // Set volume explicitly
+        engine.set_volume(0.3);
+        assert!((engine.volume() - 0.3).abs() < 1e-4);
+
+        let v = engine.volume_up();
+        assert!((v - 0.35).abs() < 1e-4);
+
+        // Clamping at zero
+        engine.set_volume(0.02);
+        let v = engine.volume_down();
+        assert!((v - 0.0).abs() < 1e-4);
     }
 }
