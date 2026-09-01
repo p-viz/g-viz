@@ -57,6 +57,12 @@ fn plain(mods: Mod) -> bool {
     (mods & PLAIN_MASK).is_empty()
 }
 
+fn plain_or_shift(mods: Mod) -> bool {
+    let ctrl_alt_gui =
+        Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LALTMOD | Mod::RALTMOD | Mod::LGUIMOD | Mod::RGUIMOD;
+    !mods.intersects(ctrl_alt_gui)
+}
+
 /// Map a key press to a command. SDL keycodes are layout-mapped and
 /// case-insensitive (`Shift+S` still yields `Keycode::S` with a SHIFT
 /// modifier), so shifted-letter preset keys fall through the `plain`
@@ -83,7 +89,7 @@ pub fn map_key(code: Keycode, mods: Mod) -> Option<Command> {
         Keycode::MediaPreviousTrack | Keycode::MediaRewind => Some(Command::PreviousTrack),
         Keycode::LeftBracket if plain(mods) => Some(Command::SeekBackward),
         Keycode::RightBracket if plain(mods) => Some(Command::SeekForward),
-        Keycode::I if plain(mods) => Some(Command::ToggleInfo),
+        Keycode::I if plain_or_shift(mods) => Some(Command::ToggleInfo),
         // Preset controls match regardless of remaining modifiers (t-viz
         // parity: WSL2-style keyboards may deliver odd modifier combos).
         Keycode::R => Some(Command::PresetModeCycle),
@@ -121,6 +127,7 @@ mod tests {
         assert_eq!(map_key(Keycode::Minus, NONE), Some(Command::VolumeDown));
         assert_eq!(map_key(Keycode::Equals, NONE), Some(Command::VolumeUp));
         assert_eq!(map_key(Keycode::I, NONE), Some(Command::ToggleInfo));
+        assert_eq!(map_key(Keycode::I, SHIFT), Some(Command::ToggleInfo));
     }
 
     #[test]

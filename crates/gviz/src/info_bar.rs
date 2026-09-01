@@ -254,7 +254,11 @@ fn format_channels(channels: u16) -> &'static str {
 /// Draw the unified bottom info bar (non-interactive translucent strip).
 /// `info_time` is the accumulated animation clock driving field cycling and
 /// both marquee sections (single clock, mirroring t-viz's scroll_frame).
-pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
+/// `anim_progress` is in `[0.0, 1.0]`, animating in from the bottom edge.
+pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32, anim_progress: f32) {
+    if anim_progress <= 0.001 {
+        return;
+    }
     let [disp_w, disp_h] = ui.io().display_size();
     if disp_w <= 1.0 || disp_h <= 1.0 {
         return;
@@ -263,7 +267,10 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
     let margin = 38.0;
     let inner_h = ui.frame_height_with_spacing();
     let bar_w = disp_w - margin * 2.0;
-    let pos_y = disp_h - margin - inner_h;
+    let target_y = disp_h - margin - inner_h;
+    let offscreen_y = disp_h + 10.0;
+    let eased = 1.0 - (1.0 - anim_progress.clamp(0.0, 1.0)).powi(3);
+    let pos_y = offscreen_y + (target_y - offscreen_y) * eased;
 
     ui.window("##info_bar")
         .flags(
@@ -276,7 +283,7 @@ pub fn draw_info_bar(ui: &Ui, status: &PlaybackStatus, info_time: f32) {
         )
         .position([margin, pos_y], Condition::Always)
         .size([bar_w, inner_h], Condition::Always)
-        .bg_alpha(0.55)
+        .bg_alpha(0.55 * eased)
         .build(|| {
             let glyphs = pick_glyphs(ui);
             let w = ui.content_region_avail_width();

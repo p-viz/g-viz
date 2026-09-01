@@ -6,7 +6,7 @@
 //! files onto the window.
 
 use anyhow::Result;
-use dear_imgui_rs::{Condition, Ui};
+use dear_imgui_rs::{Condition, Ui, WindowFlags};
 use gviz_shell::app::{Application, KeyActions, UiActions};
 use gviz_shell::config::Config;
 use gviz_shell::logger::{self, LogLevel};
@@ -60,15 +60,70 @@ where
     }
 }
 
+/// UI layout visibility modes cycled with `i` / `I`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum UiMode {
+    /// Default / startup: Info bar only
+    #[default]
+    InfoBarOnly,
+    /// 1st cycle: Info bar & Media/Presets
+    InfoBarAndMediaPresets,
+    /// 2nd cycle: Info bar & Media/Presets & Settings
+    All,
+    /// 3rd cycle: No UI
+    None,
+}
+
+impl UiMode {
+    fn next(self) -> Self {
+        match self {
+            UiMode::InfoBarOnly => UiMode::InfoBarAndMediaPresets,
+            UiMode::InfoBarAndMediaPresets => UiMode::All,
+            UiMode::All => UiMode::None,
+            UiMode::None => UiMode::InfoBarOnly,
+        }
+    }
+
+    fn show_info_bar(self) -> bool {
+        matches!(
+            self,
+            UiMode::InfoBarOnly | UiMode::InfoBarAndMediaPresets | UiMode::All
+        )
+    }
+
+    fn show_media_presets(self) -> bool {
+        matches!(self, UiMode::InfoBarAndMediaPresets | UiMode::All)
+    }
+
+    fn show_settings(self) -> bool {
+        matches!(self, UiMode::All)
+    }
+}
+
 /// Overlay UI state shared between frames.
 struct OverlayState {
     show_log_console: bool,
-    /// Bottom metadata info bar visibility (`i` toggles).
-    show_info_bar: bool,
+    ui_mode: UiMode,
+    /// Animation progress [0.0, 1.0] for each element.
+    info_bar_anim: f32,
+    media_presets_anim: f32,
+    settings_anim: f32,
     /// Accumulated animation clock for field cycling + marquee.
     info_time: f32,
     /// Pending preset directory selected via async folder dialog.
     pending_preset_dir: Option<String>,
+}
+
+fn advance_anim(val: &mut f32, target: f32, step: f32) {
+    if *val < target {
+        *val = (*val + step).min(target);
+    } else if *val > target {
+        *val = (*val - step).max(target);
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
 /// Handles shared between the UI closure and the stage.
@@ -122,11 +177,6 @@ fn seek_to(shared: &Shared, seconds: f64) {
     }
 }
 
-fn fmt_time(secs: f64) -> String {
-    let total = secs.max(0.0).floor() as u64;
-    format!("{:02}:{:02}", total / 60, total % 60)
-}
-
 /// Execute a keyboard [`keys::Command`] exactly like its Transport /
 /// Presets-window button counterpart. Returns shell-level actions (quit).
 fn handle_key_command(
@@ -171,15 +221,8 @@ fn handle_key_command(
         }
         Command::ToggleInfo => {
             if let Ok(mut state) = overlay.lock() {
-                state.show_info_bar = !state.show_info_bar;
-                logger::debug(format!(
-                    "Info bar {}",
-                    if state.show_info_bar {
-                        "shown"
-                    } else {
-                        "hidden"
-                    }
-                ));
+                state.ui_mode = state.ui_mode.next();
+                logger::debug(format!("UI mode: {:?}", state.ui_mode));
             }
             KeyActions::default()
         }
@@ -219,7 +262,10 @@ fn main() -> Result<()> {
 
     let overlay = Arc::new(Mutex::new(OverlayState {
         show_log_console: false,
-        show_info_bar: true,
+        ui_mode: UiMode::InfoBarOnly,
+        info_bar_anim: 1.0,
+        media_presets_anim: 0.0,
+        settings_anim: 0.0,
         info_time: 0.0,
         pending_preset_dir: None,
     }));
@@ -239,23 +285,77 @@ fn main() -> Result<()> {
                 .expect("status mutex poisoned")
                 .clone();
 
-            // Info bar first so the movable windows layer above it.
-            if state.show_info_bar {
+            // Animation pacer (~280ms duration)
+            const ANIM_SPEED: f32 = 1.0 / 0.28;
+            let target_info = if state.ui_mode.show_info_bar() {
+                1.0
+            } else {
+                0.0
+            };
+            let target_mp = if state.ui_mode.show_media_presets() {
+                1.0
+            } else {
+                0.0
+            };
+            let target_set = if state.ui_mode.show_settings() {
+                1.0
+            } else {
+                0.0
+            };
+
+            advance_anim(&mut state.info_bar_anim, target_info, delta * ANIM_SPEED);
+            advance_anim(&mut state.media_presets_anim, target_mp, delta * ANIM_SPEED);
+            advance_anim(&mut state.settings_anim, target_set, delta * ANIM_SPEED);
+
+            let [disp_w, disp_h] = ui.io().display_size();
+            let margin = 38.0;
+            let inner_h = ui.frame_height_with_spacing();
+            let panel_w = (disp_w * 0.20).clamp(240.0, (disp_w - margin * 3.0) * 0.5);
+            let panel_top = margin;
+            let info_bar_top = disp_h - margin - inner_h;
+            let panel_h = (info_bar_top - panel_top - margin).max(120.0);
+
+            // Info bar animates from bottom edge
+            if state.info_bar_anim > 0.001 {
                 state.info_time += delta;
-                info_bar::draw_info_bar(ui, &status_snapshot, state.info_time);
+                info_bar::draw_info_bar(ui, &status_snapshot, state.info_time, state.info_bar_anim);
             }
 
-            draw_transport_window(ui, &draw_shared, &status_snapshot);
-            draw_settings_window(
-                ui,
-                &draw_shared,
-                &draw_overlay,
-                &mut state,
-                config,
-                refresh_hz,
-                &status_snapshot,
-                &mut actions,
-            );
+            // Media & Presets element ("g-viz") animates from left edge
+            if state.media_presets_anim > 0.001 {
+                let eased = ease_out_cubic(state.media_presets_anim);
+                let target_x = margin;
+                let offscreen_x = -panel_w - 20.0;
+                let pos_x = offscreen_x + (target_x - offscreen_x) * eased;
+                draw_media_presets_window(
+                    ui,
+                    &draw_shared,
+                    &draw_overlay,
+                    &status_snapshot,
+                    [pos_x, panel_top],
+                    [panel_w, panel_h],
+                );
+            }
+
+            // Settings element animates from right edge
+            if state.settings_anim > 0.001 {
+                let eased = ease_out_cubic(state.settings_anim);
+                let target_x = disp_w - margin - panel_w;
+                let offscreen_x = disp_w + 20.0;
+                let pos_x = offscreen_x + (target_x - offscreen_x) * eased;
+                draw_settings_window(
+                    ui,
+                    &draw_shared,
+                    &mut state,
+                    config,
+                    refresh_hz,
+                    &status_snapshot,
+                    &mut actions,
+                    [pos_x, panel_top],
+                    [panel_w, panel_h],
+                );
+            }
+
             if state.show_log_console {
                 draw_log_console(ui, &mut state.show_log_console);
             }
@@ -408,144 +508,40 @@ fn main() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Transport window
+// Combined Media & Presets window ("g-viz")
 // ---------------------------------------------------------------------------
 
-fn draw_transport_window(ui: &Ui, shared: &Shared, status: &PlaybackStatus) {
-    ui.window("Transport")
-        .size([420.0, 0.0], Condition::FirstUseEver)
+fn draw_media_presets_window(
+    ui: &Ui,
+    shared: &Shared,
+    overlay: &Arc<Mutex<OverlayState>>,
+    status: &PlaybackStatus,
+    pos: [f32; 2],
+    size: [f32; 2],
+) {
+    ui.window("g-viz")
+        .flags(
+            WindowFlags::NO_COLLAPSE
+                | WindowFlags::NO_SAVED_SETTINGS
+                | WindowFlags::NO_MOVE
+                | WindowFlags::NO_RESIZE
+                | WindowFlags::NO_NAV
+                | WindowFlags::NO_FOCUS_ON_APPEARING,
+        )
+        .position(pos, Condition::Always)
+        .size(size, Condition::Always)
+        .bg_alpha(0.85)
         .build(|| {
-            let source_label = match status.source {
-                Source::File => "File",
-                Source::Loopback => "Loopback",
-                Source::Mic => "Mic",
-                Source::None => "Idle",
-            };
-            ui.text(format!("[{source_label}] {}", status.track));
-            ui.text(format!(
-                "{} / {}   {} Hz{}",
-                fmt_time(status.elapsed),
-                status
-                    .duration
-                    .map(fmt_time)
-                    .unwrap_or_else(|| "--:--".to_string()),
-                status.sample_rate,
-                if status.playing { "  >" } else { "" }
-            ));
-
+            // ---- Media section ----------------------------------------
+            ui.text("Media");
             ui.separator();
 
-            // Seek slider — commits on release (deactivated-after-edit).
-            let max = status.duration.unwrap_or(0.0).max(1.0) as f32;
-            let mut v = status.elapsed as f32;
-            ui.slider_f32("Seek", &mut v, 0.0, max);
-            if ui.is_item_deactivated_after_edit() {
-                seek_to(shared, v as f64);
-            }
-
-            // Volume slider — 0 % to 100 %.
-            let mut vol = (status.volume * 100.0).round();
-            ui.slider_f32("Volume", &mut vol, 0.0, 100.0);
-            if ui.is_item_edited() {
-                let mut engine = shared.audio.lock().expect("audio engine poisoned");
-                engine.set_volume(vol / 100.0);
-            }
-
-            if ui.button(if status.playing { "Pause" } else { "Play" }) {
-                let mut engine = shared.audio.lock().expect("audio engine poisoned");
-                if status.playing {
-                    engine.pause();
-                } else if let Err(e) = engine.play() {
-                    logger::warning(format!("Play failed: {e}"));
-                }
-            }
-            ui.same_line();
-            if ui.button("-5s") {
-                let elapsed = shared.status.lock().map(|s| s.elapsed).unwrap_or(0.0);
-                seek_to(shared, elapsed - SEEK_STEP_SECS);
-            }
-            ui.same_line();
-            if ui.button("+5s") {
-                let elapsed = shared.status.lock().map(|s| s.elapsed).unwrap_or(0.0);
-                seek_to(shared, elapsed + SEEK_STEP_SECS);
-            }
-            ui.same_line();
-            if ui.button("Stop") {
-                let mut engine = shared.audio.lock().expect("audio engine poisoned");
-                engine.stop();
-            }
-
-            // Playlist transport + modes.
-            if ui.button("|< Prev")
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.prev_track = true;
-            }
-            ui.same_line();
-            if ui.button("Next >|")
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.next_track = true;
-            }
-            ui.same_line();
-            let shuf_label = if status.shuffle {
-                "Shuffle: On"
-            } else {
-                "Shuffle: Off"
-            };
-            if ui.button(shuf_label)
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.toggle_shuffle = true;
-            }
-            ui.same_line();
-            let repeat_label = match status.repeat_mode {
-                1 => "Repeat: All",
-                2 => "Repeat: One",
-                _ => "Repeat: Off",
-            };
-            if ui.button(repeat_label)
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.cycle_repeat = true;
-            }
-
-            // Queue browser.
-            if !status.playlist.is_empty() {
-                ui.separator();
-                ui.text(format!("Queue ({} tracks)", status.playlist.len()));
-                ui.list_box_config("##queue")
-                    .size([0.0, 140.0])
-                    .build(ui, || {
-                        for (i, track) in status.playlist.iter().enumerate() {
-                            let label = format!(
-                                "{}. {}",
-                                i + 1,
-                                std::path::Path::new(track)
-                                    .file_stem()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| track.clone())
-                            );
-                            let clicked = ui
-                                .selectable_config(label.as_str())
-                                .selected(i == status.playlist_index)
-                                .build();
-                            if clicked && let Ok(mut c) = shared.commands.lock() {
-                                c.playlist_play = Some(i);
-                            }
-                        }
-                    });
-            }
-
-            ui.separator();
-
-            const MEDIA_FILTER: &str = "Media (audio / playlist)";
-            if ui.button("Load…") {
+            if ui.button("Load File") {
                 let shared = shared.clone();
                 spawn_dialog(move || {
                     let picked = rfd::FileDialog::new()
                         .add_filter(
-                            MEDIA_FILTER,
+                            "Media (audio / playlist)",
                             &[
                                 "mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac", "mod", "xm",
                                 "s3m", "it", "sid", "m3u",
@@ -582,7 +578,7 @@ fn draw_transport_window(ui: &Ui, shared: &Shared, status: &PlaybackStatus) {
                 });
             }
             ui.same_line();
-            if ui.button("Load Folder…") {
+            if ui.button("Load Folder") {
                 let shared = shared.clone();
                 spawn_dialog(move || {
                     let picked = rfd::FileDialog::new()
@@ -609,7 +605,63 @@ fn draw_transport_window(ui: &Ui, shared: &Shared, status: &PlaybackStatus) {
                 });
             }
 
+            if ui.button(if status.playing { "Pause" } else { "Play" }) {
+                let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                if status.playing {
+                    engine.pause();
+                } else if let Err(e) = engine.play() {
+                    logger::warning(format!("Play failed: {e}"));
+                }
+            }
             ui.same_line();
+            if ui.button("Stop") {
+                let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                engine.stop();
+            }
+
+            // Playlist transport + modes
+            if ui.button("|< Prev")
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.prev_track = true;
+            }
+            ui.same_line();
+            if ui.button("Next >|")
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.next_track = true;
+            }
+            ui.same_line();
+            let shuf_label = if status.shuffle {
+                "Shuffle: On"
+            } else {
+                "Shuffle: Off"
+            };
+            if ui.button(shuf_label)
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.toggle_shuffle = true;
+            }
+            ui.same_line();
+            let repeat_label = match status.repeat_mode {
+                1 => "Repeat: All",
+                2 => "Repeat: One",
+                _ => "Repeat: Off",
+            };
+            if ui.button(repeat_label)
+                && let Ok(mut c) = shared.commands.lock()
+            {
+                c.cycle_repeat = true;
+            }
+
+            // Volume slider
+            let mut vol = (status.volume * 100.0).round();
+            ui.slider_f32("Volume", &mut vol, 0.0, 100.0);
+            if ui.is_item_edited() {
+                let mut engine = shared.audio.lock().expect("audio engine poisoned");
+                engine.set_volume(vol / 100.0);
+            }
+
             if ui.button("Loopback") {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 match engine.start_loopback() {
@@ -648,35 +700,40 @@ fn draw_transport_window(ui: &Ui, shared: &Shared, status: &PlaybackStatus) {
                 }
             }
 
+            // Queue browser if non-empty
+            if !status.playlist.is_empty() {
+                ui.text(format!("Queue ({} tracks)", status.playlist.len()));
+                ui.list_box_config("##queue")
+                    .size([0.0, 90.0])
+                    .build(ui, || {
+                        for (i, track) in status.playlist.iter().enumerate() {
+                            let label = format!(
+                                "{}. {}",
+                                i + 1,
+                                std::path::Path::new(track)
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| track.clone())
+                            );
+                            let clicked = ui
+                                .selectable_config(label.as_str())
+                                .selected(i == status.playlist_index)
+                                .build();
+                            if clicked && let Ok(mut c) = shared.commands.lock() {
+                                c.playlist_play = Some(i);
+                            }
+                        }
+                    });
+            }
+
+            ui.spacing();
             ui.separator();
-            ui.text("Drop an audio file onto the window to play it.");
-            ui.text_wrapped(
-                "Keys: p pause · - / = volume · s shuffle · r repeat · n/b track · [ ] seek \
-                 · S/R preset · { } preset · i info bar · q quit",
-            );
-        });
-}
 
-// ---------------------------------------------------------------------------
-// Preset browser + settings window
-// ---------------------------------------------------------------------------
+            // ---- Presets section --------------------------------------
+            ui.text("Presets");
+            ui.separator();
 
-#[allow(clippy::too_many_arguments)]
-fn draw_settings_window(
-    ui: &Ui,
-    shared: &Shared,
-    overlay: &Arc<Mutex<OverlayState>>,
-    state: &mut OverlayState,
-    config: &Config,
-    refresh_hz: f32,
-    status: &PlaybackStatus,
-    actions: &mut UiActions,
-) {
-    ui.window("Presets && Settings")
-        .size([420.0, 560.0], Condition::FirstUseEver)
-        .build(|| {
-            // ---- Preset loading (mirrors the media open-button pattern) --
-            if ui.button("Open Preset…") {
+            if ui.button("Open File") {
                 let shared = shared.clone();
                 spawn_dialog(move || {
                     let picked = rfd::FileDialog::new()
@@ -694,7 +751,7 @@ fn draw_settings_window(
                 });
             }
             ui.same_line();
-            if ui.button("Open Folder…") {
+            if ui.button("Open Folder") {
                 let shared = shared.clone();
                 let overlay = Arc::clone(overlay);
                 spawn_dialog(move || {
@@ -716,8 +773,7 @@ fn draw_settings_window(
                 });
             }
 
-            ui.text_wrapped(format!("Root: {}", status.preset_root));
-            ui.text(format!(
+            ui.text_wrapped(format!(
                 "Active ({} of {}): {}",
                 status.preset_index + 1,
                 status.preset_count.max(1),
@@ -740,11 +796,9 @@ fn draw_settings_window(
                 commands.preset_dir += 1;
             }
 
-            ui.separator();
-
-            // Preset browser — click to activate.
+            // Preset browser list box
             ui.list_box_config("##presets")
-                .size([0.0, 220.0])
+                .size([0.0, 110.0])
                 .build(ui, || {
                     for (i, name) in status.preset_names.iter().enumerate() {
                         let clicked = ui
@@ -762,10 +816,7 @@ fn draw_settings_window(
                 ui.text_wrapped(err);
             }
 
-            ui.separator();
-
-            // ---- Switching behaviour ------------------------------------
-            ui.text(format!("Preset auto-advance: {}", status.preset_repeat));
+            ui.text(format!("Advance: {}", status.preset_repeat));
             if ui.button("Cycle Advance Mode")
                 && let Ok(mut c) = shared.commands.lock()
             {
@@ -777,6 +828,41 @@ fn draw_settings_window(
             {
                 c.toggle_preset_shuffle = true;
             }
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Settings window
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_window(
+    ui: &Ui,
+    shared: &Shared,
+    state: &mut OverlayState,
+    config: &Config,
+    refresh_hz: f32,
+    status: &PlaybackStatus,
+    actions: &mut UiActions,
+    pos: [f32; 2],
+    size: [f32; 2],
+) {
+    ui.window("Settings")
+        .flags(
+            WindowFlags::NO_COLLAPSE
+                | WindowFlags::NO_SAVED_SETTINGS
+                | WindowFlags::NO_MOVE
+                | WindowFlags::NO_RESIZE
+                | WindowFlags::NO_NAV
+                | WindowFlags::NO_FOCUS_ON_APPEARING,
+        )
+        .position(pos, Condition::Always)
+        .size(size, Condition::Always)
+        .bg_alpha(0.85)
+        .build(|| {
+            // ---- Presets & Transitions --------------------------------
+            ui.text("Presets & Transitions");
+            ui.separator();
 
             const TS_ITEMS: [&str; 4] = ["Slow", "Standard", "Fast", "Random"];
             let ts_selected = TS_ITEMS
@@ -797,15 +883,11 @@ fn draw_settings_window(
             let mut interval = (config.preset_interval as i32).clamp(5, 120);
             if ui.slider_i32("Advance Interval", &mut interval, 5, 120) {
                 actions.preset_interval = Some(interval as u64);
-                // Live: the stage re-reads settings each frame.
                 if let Ok(mut settings) = shared.settings.lock() {
                     settings.preset_interval_secs = interval as u64;
                 }
             }
 
-            ui.separator();
-
-            // ---- Beat cuts + hot reload ----------------------------------
             if ui.button(format!("Beat Cuts: {}", status.beat_cuts))
                 && let Ok(mut c) = shared.commands.lock()
             {
@@ -828,9 +910,11 @@ fn draw_settings_window(
                 actions.dev_mode = Some(!status.dev_mode_active);
             }
 
+            ui.spacing();
+            // ---- Display & Graphics -----------------------------------
+            ui.text("Display & Graphics");
             ui.separator();
 
-            // ---- Display / analysis --------------------------------------
             const VSYNC_ITEMS: [&str; 3] = [
                 "Standard VSync (FIFO)",
                 "Fast VSync (Mailbox)",
@@ -854,11 +938,18 @@ fn draw_settings_window(
             } else {
                 config.target_fps.clamp(MIN_FPS, max_fps)
             };
-            // Plain slider + commit-on-change: applies live every drag frame
-            // (the shell pacer picks it up immediately and persists).
             if ui.slider_i32("Target FPS Cap", &mut fps, MIN_FPS, max_fps) {
                 actions.target_fps = Some(fps);
             }
+
+            if refresh_hz > 0.0 {
+                ui.text(format!("Display refresh: {refresh_hz:.1} Hz"));
+            }
+
+            ui.spacing();
+            // ---- Audio & Analysis -------------------------------------
+            ui.text("Audio & Analysis");
+            ui.separator();
 
             let mut sensitivity = config.sensitivity;
             ui.slider_f32("FFT Sensitivity", &mut sensitivity, 0.1, 3.0);
@@ -870,10 +961,7 @@ fn draw_settings_window(
                 logger::info(format!("Sensitivity set to {sensitivity:.2}"));
             }
 
-            ui.separator();
-
-            // ---- SID songlengths database ---------------------------------
-            if ui.button("SID Songlengths DB…") {
+            if ui.button("SID Songlengths DB") {
                 spawn_dialog(move || {
                     let picked = rfd::FileDialog::new()
                         .add_filter("Songlengths", &["txt", "dat"])
@@ -886,11 +974,12 @@ fn draw_settings_window(
                 });
             }
 
-            ui.checkbox("Debug Log Console", &mut state.show_log_console);
+            ui.spacing();
+            // ---- Diagnostics ------------------------------------------
+            ui.text("Diagnostics");
+            ui.separator();
 
-            if refresh_hz > 0.0 {
-                ui.text(format!("Display refresh: {refresh_hz:.1} Hz"));
-            }
+            ui.checkbox("Debug Log Console", &mut state.show_log_console);
         });
 }
 
@@ -1022,5 +1111,57 @@ fn parse_transition_speed(s: &str) -> gviz_viz::renderer::TransitionSpeed {
             .parse::<f32>()
             .map(TransitionSpeed::Custom)
             .unwrap_or(TransitionSpeed::Random),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_mode_cycle_order() {
+        let mut mode = UiMode::InfoBarOnly;
+        assert!(mode.show_info_bar());
+        assert!(!mode.show_media_presets());
+        assert!(!mode.show_settings());
+
+        mode = mode.next();
+        assert_eq!(mode, UiMode::InfoBarAndMediaPresets);
+        assert!(mode.show_info_bar());
+        assert!(mode.show_media_presets());
+        assert!(!mode.show_settings());
+
+        mode = mode.next();
+        assert_eq!(mode, UiMode::All);
+        assert!(mode.show_info_bar());
+        assert!(mode.show_media_presets());
+        assert!(mode.show_settings());
+
+        mode = mode.next();
+        assert_eq!(mode, UiMode::None);
+        assert!(!mode.show_info_bar());
+        assert!(!mode.show_media_presets());
+        assert!(!mode.show_settings());
+
+        mode = mode.next();
+        assert_eq!(mode, UiMode::InfoBarOnly);
+    }
+
+    #[test]
+    fn animation_helpers() {
+        let mut val = 0.0;
+        advance_anim(&mut val, 1.0, 0.5);
+        assert_eq!(val, 0.5);
+        advance_anim(&mut val, 1.0, 0.6);
+        assert_eq!(val, 1.0);
+
+        advance_anim(&mut val, 0.0, 0.4);
+        assert_eq!(val, 0.6);
+        advance_anim(&mut val, 0.0, 0.8);
+        assert_eq!(val, 0.0);
+
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.5);
     }
 }

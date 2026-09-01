@@ -26,11 +26,10 @@ pub enum UiError {
 pub fn create_context(content_scale: f32) -> Context {
     let mut imgui = Context::create();
 
-    // Keyboard + gamepad navigation (the SDL backend feeds gamepads).
+    // Gamepad navigation (keyboard navigation is disabled so global shortcuts remain responsive).
     {
         let io = imgui.io_mut();
         let mut flags = io.config_flags();
-        flags.insert(ConfigFlags::NAV_ENABLE_KEYBOARD);
         flags.insert(ConfigFlags::NAV_ENABLE_GAMEPAD);
         io.set_config_flags(flags);
     }
