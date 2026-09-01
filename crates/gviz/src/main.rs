@@ -704,7 +704,7 @@ fn draw_media_presets_window(
 
             let btn_w3 = ((avail_w - spacing * 2.0) / 3.0).floor();
 
-            if draw_input_button(ui, "Media", is_media, [btn_w3, 0.0]) && !is_media {
+            if draw_input_button(ui, "Media##input", is_media, [btn_w3, 0.0]) && !is_media {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 engine.stop();
                 if let Ok(mut status_lock) = shared.status.lock() {
@@ -720,7 +720,8 @@ fn draw_media_presets_window(
                 logger::info("Switched input to Media");
             }
             ui.same_line();
-            if draw_input_button(ui, "Loopback", is_loopback, [btn_w3, 0.0]) && !is_loopback {
+            if draw_input_button(ui, "Loopback##input", is_loopback, [btn_w3, 0.0]) && !is_loopback
+            {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 match engine.start_loopback() {
                     Ok(()) => {
@@ -753,7 +754,7 @@ fn draw_media_presets_window(
                 }
             }
             ui.same_line();
-            if draw_input_button(ui, "Mic", is_mic, [btn_w3, 0.0]) && !is_mic {
+            if draw_input_button(ui, "Mic##input", is_mic, [btn_w3, 0.0]) && !is_mic {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 match engine.start_mic_input() {
                     Ok(()) => {
@@ -796,7 +797,7 @@ fn draw_media_presets_window(
                 let spacing = ui.clone_style().item_spacing()[0];
                 let btn_w2 = ((avail_w - spacing) * 0.5).floor();
 
-                if ui.button_with_size("Load File", [btn_w2, 0.0]) {
+                if ui.button_with_size("Load File##media", [btn_w2, 0.0]) {
                     let shared = shared.clone();
                     spawn_dialog(move || {
                         let picked = rfd::FileDialog::new()
@@ -838,7 +839,7 @@ fn draw_media_presets_window(
                     });
                 }
                 ui.same_line();
-                if ui.button_with_size("Load Folder", [btn_w2, 0.0]) {
+                if ui.button_with_size("Load Folder##media", [btn_w2, 0.0]) {
                     let shared = shared.clone();
                     spawn_dialog(move || {
                         let picked = rfd::FileDialog::new()
@@ -867,8 +868,12 @@ fn draw_media_presets_window(
 
                 // Transport row: Play/Pause, Stop, Prev, Next
                 let btn_w4 = ((avail_w - spacing * 3.0) / 4.0).floor();
-                if ui.button_with_size(if status.playing { "Pause" } else { "Play" }, [btn_w4, 0.0])
-                {
+                let play_label = if status.playing {
+                    "Pause##media"
+                } else {
+                    "Play##media"
+                };
+                if ui.button_with_size(play_label, [btn_w4, 0.0]) {
                     let mut engine = shared.audio.lock().expect("audio engine poisoned");
                     if status.playing {
                         engine.pause();
@@ -877,18 +882,18 @@ fn draw_media_presets_window(
                     }
                 }
                 ui.same_line();
-                if ui.button_with_size("Stop", [btn_w4, 0.0]) {
+                if ui.button_with_size("Stop##media", [btn_w4, 0.0]) {
                     let mut engine = shared.audio.lock().expect("audio engine poisoned");
                     engine.stop();
                 }
                 ui.same_line();
-                if ui.button_with_size("|< Prev", [btn_w4, 0.0])
+                if ui.button_with_size("|< Prev##media", [btn_w4, 0.0])
                     && let Ok(mut c) = shared.commands.lock()
                 {
                     c.prev_track = true;
                 }
                 ui.same_line();
-                if ui.button_with_size("Next >|", [btn_w4, 0.0])
+                if ui.button_with_size("Next >|##media", [btn_w4, 0.0])
                     && let Ok(mut c) = shared.commands.lock()
                 {
                     c.next_track = true;
@@ -896,9 +901,9 @@ fn draw_media_presets_window(
 
                 // Modes row: Shuffle, Repeat
                 let shuf_label = if status.shuffle {
-                    "Shuffle: On"
+                    "Shuffle: On##media_shuffle"
                 } else {
-                    "Shuffle: Off"
+                    "Shuffle: Off##media_shuffle"
                 };
                 if ui.button_with_size(shuf_label, [btn_w2, 0.0])
                     && let Ok(mut c) = shared.commands.lock()
@@ -907,9 +912,9 @@ fn draw_media_presets_window(
                 }
                 ui.same_line();
                 let repeat_label = match status.repeat_mode {
-                    1 => "Repeat: All",
-                    2 => "Repeat: One",
-                    _ => "Repeat: Off",
+                    1 => "Repeat: All##media_repeat",
+                    2 => "Repeat: One##media_repeat",
+                    _ => "Repeat: Off##media_repeat",
                 };
                 if ui.button_with_size(repeat_label, [btn_w2, 0.0])
                     && let Ok(mut c) = shared.commands.lock()
@@ -964,7 +969,7 @@ fn draw_media_presets_window(
 
             let btn_w2 = ((avail_w - spacing) * 0.5).floor();
 
-            if ui.button_with_size("Open File", [btn_w2, 0.0]) {
+            if ui.button_with_size("Open File##presets", [btn_w2, 0.0]) {
                 let shared = shared.clone();
                 spawn_dialog(move || {
                     let picked = rfd::FileDialog::new()
@@ -982,7 +987,7 @@ fn draw_media_presets_window(
                 });
             }
             ui.same_line();
-            if ui.button_with_size("Open Folder", [btn_w2, 0.0]) {
+            if ui.button_with_size("Open Folder##presets", [btn_w2, 0.0]) {
                 let shared = shared.clone();
                 let overlay = Arc::clone(overlay);
                 spawn_dialog(move || {
@@ -1016,13 +1021,13 @@ fn draw_media_presets_window(
             );
             centered_text(ui, active_str);
 
-            if ui.button_with_size("< Prev Preset", [btn_w2, 0.0])
+            if ui.button_with_size("< Prev Preset##presets", [btn_w2, 0.0])
                 && let Ok(mut commands) = shared.commands.lock()
             {
                 commands.preset_dir -= 1;
             }
             ui.same_line();
-            if ui.button_with_size("Next Preset >", [btn_w2, 0.0])
+            if ui.button_with_size("Next Preset >##presets", [btn_w2, 0.0])
                 && let Ok(mut commands) = shared.commands.lock()
             {
                 commands.preset_dir += 1;
@@ -1049,9 +1054,9 @@ fn draw_media_presets_window(
             }
 
             let adv_label = if status.preset_repeat == "Off" {
-                "Advance: Off"
+                "Advance: Off##preset_advance"
             } else {
-                "Advance: On"
+                "Advance: On##preset_advance"
             };
             if ui.button_with_size(adv_label, [btn_w2, 0.0])
                 && let Ok(mut c) = shared.commands.lock()
@@ -1060,9 +1065,9 @@ fn draw_media_presets_window(
             }
             ui.same_line();
             let shuf_label = if status.preset_shuffle {
-                "Shuffle: On"
+                "Shuffle: On##preset_shuffle"
             } else {
-                "Shuffle: Off"
+                "Shuffle: Off##preset_shuffle"
             };
             if ui.button_with_size(shuf_label, [btn_w2, 0.0])
                 && let Ok(mut c) = shared.commands.lock()
