@@ -112,6 +112,10 @@ struct OverlayState {
     info_time: f32,
     /// Pending preset directory selected via async folder dialog.
     pending_preset_dir: Option<String>,
+    /// Volume indicator popup state.
+    last_volume: f32,
+    volume_timer: f32,
+    volume_anim: f32,
 }
 
 fn advance_anim(val: &mut f32, target: f32, step: f32) {
@@ -210,12 +214,18 @@ fn handle_key_command(
         Command::VolumeUp => {
             let mut engine = shared.audio.lock().expect("audio engine poisoned");
             let v = engine.volume_up();
+            if let Ok(mut status) = shared.status.lock() {
+                status.volume = v;
+            }
             logger::info(format!("Volume: {:.0}%", v * 100.0));
             KeyActions::default()
         }
         Command::VolumeDown => {
             let mut engine = shared.audio.lock().expect("audio engine poisoned");
             let v = engine.volume_down();
+            if let Ok(mut status) = shared.status.lock() {
+                status.volume = v;
+            }
             logger::info(format!("Volume: {:.0}%", v * 100.0));
             KeyActions::default()
         }
@@ -255,7 +265,10 @@ fn handle_key_command(
 fn main() -> Result<()> {
     let shared = Shared {
         audio: Arc::new(Mutex::new(AudioEngine::new())),
-        status: Arc::new(Mutex::new(PlaybackStatus::default())),
+        status: Arc::new(Mutex::new(PlaybackStatus {
+            volume: 1.0,
+            ..PlaybackStatus::default()
+        })),
         settings: Arc::new(Mutex::new(StageSettings::default())),
         commands: Arc::new(Mutex::new(StageCommands::default())),
     };
@@ -268,6 +281,9 @@ fn main() -> Result<()> {
         settings_anim: 0.0,
         info_time: 0.0,
         pending_preset_dir: None,
+        last_volume: 1.0,
+        volume_timer: 0.0,
+        volume_anim: 0.0,
     }));
 
     let draw_shared = shared.clone();
@@ -315,10 +331,36 @@ fn main() -> Result<()> {
             let info_bar_top = disp_h - margin - inner_h;
             let panel_h = (info_bar_top - panel_top - margin).max(120.0);
 
+            // Volume indicator logic: track changes and trigger 1.5s pop-up
+            let current_vol = status_snapshot.volume;
+            if (current_vol - state.last_volume).abs() > 0.001 {
+                state.last_volume = current_vol;
+                state.volume_timer = 1.5;
+            }
+            if state.volume_timer > 0.0 {
+                state.volume_timer = (state.volume_timer - delta).max(0.0);
+            }
+            let target_vol = if state.volume_timer > 0.0 { 1.0 } else { 0.0 };
+            advance_anim(&mut state.volume_anim, target_vol, delta * 5.0);
+
             // Info bar animates from bottom edge
             if state.info_bar_anim > 0.001 {
                 state.info_time += delta;
                 info_bar::draw_info_bar(ui, &status_snapshot, state.info_time, state.info_bar_anim);
+            }
+
+            // Volume indicator pop-up (placed centrally above info-bar, in-line with panel bottom)
+            if state.volume_anim > 0.001 {
+                let vol_w = disp_w * 0.25;
+                let vol_x = (disp_w - vol_w) * 0.5;
+                let vol_y = panel_top + panel_h - inner_h;
+                draw_volume_indicator(
+                    ui,
+                    current_vol,
+                    state.volume_anim,
+                    [vol_x, vol_y],
+                    [vol_w, inner_h],
+                );
             }
 
             // Media & Presets element ("g-viz") animates from left edge
@@ -491,13 +533,15 @@ fn main() -> Result<()> {
     app.set_on_file_drop(on_drop);
 
     // Keyboard shortcuts (t-viz keymap parity) drive the same command
-    // channel as the UI buttons.
+    // channel as the UI buttons. Audio volume/seek inputs repeat when held.
     let key_shared = shared.clone();
     let key_overlay = Arc::clone(&overlay);
-    app.set_on_key(Box::new(move |code, mods| {
+    app.set_on_key(Box::new(move |code, mods, repeat| {
         match keys::map_key(code, mods) {
-            Some(cmd) => handle_key_command(&key_shared, &key_overlay, cmd),
-            None => KeyActions::default(),
+            Some(cmd) if !repeat || cmd.allows_repeat() => {
+                handle_key_command(&key_shared, &key_overlay, cmd)
+            }
+            _ => KeyActions::default(),
         }
     }));
 
@@ -530,14 +574,14 @@ fn centered_section_header(ui: &Ui, title: &str) {
 
 fn draw_input_button(ui: &Ui, label: &str, is_selected: bool, size: [f32; 2]) -> bool {
     if is_selected {
-        let _c1 = ui.push_style_color(dear_imgui_rs::StyleColor::Button, [0.20, 0.45, 0.85, 1.00]);
+        let _c1 = ui.push_style_color(dear_imgui_rs::StyleColor::Button, [0.85, 0.20, 0.52, 1.00]);
         let _c2 = ui.push_style_color(
             dear_imgui_rs::StyleColor::ButtonHovered,
-            [0.26, 0.52, 0.92, 1.00],
+            [0.95, 0.28, 0.62, 1.00],
         );
         let _c3 = ui.push_style_color(
             dear_imgui_rs::StyleColor::ButtonActive,
-            [0.16, 0.35, 0.75, 1.00],
+            [0.75, 0.15, 0.45, 1.00],
         );
         ui.button_with_size(label, size)
     } else {
@@ -553,6 +597,74 @@ fn draw_input_button(ui: &Ui, label: &str, is_selected: bool, size: [f32; 2]) ->
         let _c4 = ui.push_style_color(dear_imgui_rs::StyleColor::Text, [0.60, 0.62, 0.68, 1.00]);
         ui.button_with_size(label, size)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Volume Indicator Pop-up (matching info-bar styling and height)
+// ---------------------------------------------------------------------------
+
+fn draw_volume_indicator(ui: &Ui, volume: f32, anim_progress: f32, pos: [f32; 2], size: [f32; 2]) {
+    if anim_progress <= 0.001 {
+        return;
+    }
+    let eased = ease_out_cubic(anim_progress);
+
+    ui.window("##volume_indicator")
+        .flags(
+            WindowFlags::NO_DECORATION
+                | WindowFlags::NO_MOVE
+                | WindowFlags::NO_SAVED_SETTINGS
+                | WindowFlags::NO_FOCUS_ON_APPEARING
+                | WindowFlags::NO_NAV
+                | WindowFlags::NO_MOUSE_INPUTS,
+        )
+        .position(pos, Condition::Always)
+        .size(size, Condition::Always)
+        .bg_alpha(0.65 * eased)
+        .build(|| {
+            let [w, _h] = ui.content_region_avail();
+            let start_pos = ui.cursor_start_pos();
+            let y = start_pos[1];
+            let sp_px = ui.calc_text_size(" ")[0];
+
+            let left_label = "Volume:";
+            let label_w = ui.calc_text_size(left_label)[0];
+
+            let pct_text = format!("{:.0}%", (volume * 100.0).round());
+            let pct_w = ui.calc_text_size(&pct_text)[0];
+
+            let left_x = sp_px * 2.0;
+            let right_x = (w - pct_w - sp_px).max(left_x + label_w + sp_px * 4.0);
+
+            // Draw "Volume:"
+            ui.set_cursor_pos([left_x, y]);
+            ui.text_colored([0.70, 0.70, 0.72, eased], left_label);
+
+            // Draw Percentage on the right in neon sunset yellow
+            ui.set_cursor_pos([right_x, y]);
+            ui.text_colored([1.00, 0.82, 0.20, eased], &pct_text);
+
+            // Draw horizontal progress bar in the middle with neon sunset yellow fill
+            let bar_left = left_x + label_w + sp_px * 2.0;
+            let bar_right = right_x - sp_px * 2.0;
+            let bar_w = (bar_right - bar_left).max(10.0);
+            let bar_h = (ui.text_line_height() * 0.50).clamp(4.0, 8.0);
+            let bar_y = y + (ui.text_line_height() - bar_h) * 0.5;
+
+            ui.set_cursor_pos([bar_left, bar_y]);
+            let _c1 = ui.push_style_color(
+                dear_imgui_rs::StyleColor::PlotHistogram,
+                [1.00, 0.82, 0.20, eased],
+            );
+            let _c2 = ui.push_style_color(
+                dear_imgui_rs::StyleColor::FrameBg,
+                [0.14, 0.16, 0.20, 0.85 * eased],
+            );
+            ui.progress_bar(volume.clamp(0.0, 1.0))
+                .size([bar_w, bar_h])
+                .overlay_text("")
+                .build();
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -813,6 +925,9 @@ fn draw_media_presets_window(
                 if ui.is_item_edited() {
                     let mut engine = shared.audio.lock().expect("audio engine poisoned");
                     engine.set_volume(vol / 100.0);
+                    if let Ok(mut status_lock) = shared.status.lock() {
+                        status_lock.volume = vol / 100.0;
+                    }
                 }
 
                 // Queue browser if non-empty
