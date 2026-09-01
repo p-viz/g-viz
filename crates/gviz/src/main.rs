@@ -110,11 +110,15 @@ fn load_and_play(shared: &Shared, path: &str) {
 }
 
 fn seek_to(shared: &Shared, seconds: f64) {
+    if seconds < 0.0 {
+        logger::warning("Seek failed: seek position before start of track");
+        return;
+    }
     let mut engine = shared.audio.lock().expect("audio engine mutex poisoned");
-    if let Err(e) = engine.seek(Duration::from_secs_f64(seconds.max(0.0))) {
+    if let Err(e) = engine.seek(Duration::from_secs_f64(seconds)) {
         logger::warning(format!("Seek failed: {e}"));
     } else if let Ok(mut status) = shared.status.lock() {
-        status.elapsed = seconds.max(0.0);
+        status.elapsed = seconds;
     }
 }
 
