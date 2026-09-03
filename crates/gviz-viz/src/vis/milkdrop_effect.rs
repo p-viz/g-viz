@@ -623,17 +623,6 @@ impl MilkDropEffect {
         self.geometry_custom_covered = custom_covered;
     }
 
-    /// GPU per-frame / geometry compute is now the default path (post
-    /// 2026-08-27). The `T_VIZ_GPU_PER_FRAME` env var is retained only as
-    /// an opt-out for tests/diagnostics: `0`/`false`/`off` forces the
-    /// legacy CPU fallback, any other value or unset enables GPU.
-    fn gpu_per_frame_enabled() -> bool {
-        !matches!(
-            std::env::var("T_VIZ_GPU_PER_FRAME"),
-            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-        )
-    }
-
     /// Introspection (tests/diagnostics): whether the P3 geometry compute
     /// pipeline was created.
     pub fn geometry_compute_active(&self) -> bool {
@@ -656,9 +645,9 @@ impl MilkDropEffect {
             .map(|(wgsl, ..)| wgsl.as_str())
     }
     /// Whether the P1 per-frame compute pipeline was created for this
-    /// effect (requires per-frame equations; always enabled post 2026-08-27,
-    /// `T_VIZ_GPU_PER_FRAME=0` forces legacy CPU fallback). Introspection
-    /// for tests and hosts.
+    /// effect (requires per-frame equations; the GPU path is unconditional
+    /// post 2026-08-30 — the env-var gate is retired). Introspection for
+    /// tests and hosts.
     pub fn per_frame_compute_active(&self) -> bool {
         self.per_frame_compute_pipeline.is_some()
     }
@@ -1319,13 +1308,11 @@ impl VisualEffect for MilkDropEffect {
             .is_some_and(|w| w.contains("@binding(35)"));
         self.per_frame_writes_warp_field = consts_writes_warp_field;
 
-        if Self::gpu_per_frame_enabled()
-            && let (Some(wgsl), Some(ubo), Some(q_buf)) = (
-                self.per_frame_compute_wgsl.clone(),
-                self.uniform_buffer.as_ref(),
-                self.milkdrop_uniform_buffer.as_ref(),
-            )
-        {
+        if let (Some(wgsl), Some(ubo), Some(q_buf)) = (
+            self.per_frame_compute_wgsl.clone(),
+            self.uniform_buffer.as_ref(),
+            self.milkdrop_uniform_buffer.as_ref(),
+        ) {
             // Persistent user-state buffer (binding 34): present only when
             // the composed module declares it, initialized from the baked
             // default/preset values derived at load time.
@@ -1479,17 +1466,15 @@ impl VisualEffect for MilkDropEffect {
             tracing::info!("preset '{}': GPU per-frame compute active", self.name);
         }
 
-        // P3 geometry compute path (same flag). Writes the shape + custom
-        // wave portions of the vertex stream into a GPU-side f32 buffer
-        // using the CPU draw plan; persistent shape/wave state lives in a
-        // single storage buffer, and wave audio is uploaded per frame.
-        if Self::gpu_per_frame_enabled()
-            && let (Some((wgsl, state_slots)), Some(ubo), Some(q_buf)) = (
-                self.geometry_compute_wgsl.clone(),
-                self.uniform_buffer.as_ref(),
-                self.milkdrop_uniform_buffer.as_ref(),
-            )
-        {
+        // P3 geometry compute path. Writes the shape + custom wave portions
+        // of the vertex stream into a GPU-side f32 buffer using the CPU draw
+        // plan; persistent shape/wave state lives in a single storage
+        // buffer, and wave audio is uploaded per frame.
+        if let (Some((wgsl, state_slots)), Some(ubo), Some(q_buf)) = (
+            self.geometry_compute_wgsl.clone(),
+            self.uniform_buffer.as_ref(),
+            self.milkdrop_uniform_buffer.as_ref(),
+        ) {
             // The compute pass writes the SAME buffer the render graph draws
             // from (VERTEX|STORAGE usage) — no copy-back needed. In dual
             // mode the CPU upload lands first on the queue timeline and the

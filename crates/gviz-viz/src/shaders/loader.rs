@@ -635,20 +635,14 @@ pub fn load_shader_as_effect(
                     params.insert(k.clone(), *v);
                 }
 
-                // P1: per-frame equations as a contract compute module
-                // (RENDER-CONTRACT 2.1). Dispatch is the default path (post
-                // 2026-08-27, `T_VIZ_GPU_PER_FRAME=0` forces legacy CPU
-                // fallback); the CPU engine is retained only for
-                // structure-mutating fallback and parity reference. Generated
-                // before `params` moves into the MathEngine.
-                // P1/P3 compute modules (per-frame+vertex dispatch, geometry
-                // kernel). Generated before `params` moves into the
-                // MathEngine; dispatch is the default path (post 2026-08-27,
-                // `T_VIZ_GPU_PER_FRAME=0` forces CPU fallback) with the CPU
-                // engine remaining only for structure-mutating fallback
-                // (RENDER-CONTRACT
-                // 2.1). The per-frame module bakes the per_frame_init Q
-                // reset values via `_with_init`.
+                // P1/P3 compute modules (per-frame+vertex dispatch,
+                // geometry kernel), RENDER-CONTRACT 2.1. The GPU dispatch is
+                // unconditional (post 2026-08-30; the env-var gate is
+                // retired); the CPU engine remains only for
+                // structure-mutating fallback, host-side params and parity
+                // reference. Generated before `params` moves into the
+                // MathEngine. The per-frame module bakes the per_frame_init
+                // Q reset values via `_with_init`.
                 {
                     let (pf_module, geo_wgsl) = generate_milkdrop_compute_modules(&preset, &params);
                     if let Some((w, state)) = &pf_module {
