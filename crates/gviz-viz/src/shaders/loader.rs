@@ -460,14 +460,46 @@ fn generate_milkdrop_compute_modules(
         }
         match l_viz::render_milkdrop_geometry_wgsl(&shape_programs, &wave_programs, params) {
             Ok(info) if !info.wgsl.is_empty() => {
-                // A per-frame write to `fshader` gates the GPU builtin wave
-                // via geom_consts[39], which flip mode cannot observe (the
-                // CPU context is skipped, so the post-per-frame upload never
-                // sees the computed value). Keep such presets dual-path,
-                // where the live upload handles the gating.
+                // Fixed-generator consts (builtin wave + motion vectors) are
+                // uploaded post-per-frame from the CPU context (geom_consts
+                // [16..49)). A per-frame write to any of them never reaches
+                // that upload in flip mode — the CPU context is skipped — so
+                // such presets stay dual-path, where the live upload handles
+                // the computed values. `fshader` (geom_consts[39]) was the
+                // first known member; wave color/position/flag cycling and
+                // mv_* motion/color are the common cases (e.g. per-frame
+                // wave_r/g/b color sweeps rendering baked-white lines).
+                const FLIP_BREAKING_PER_FRAME_WRITES: &[&str] = &[
+                    "fshader",
+                    "wave_r",
+                    "wave_g",
+                    "wave_b",
+                    "wave_a",
+                    "wave_x",
+                    "wave_y",
+                    "wave_mystery",
+                    "wave_usedots",
+                    "wave_thick",
+                    "wave_additive",
+                    "wave_brighten",
+                    "modwavealphastart",
+                    "modwavealphaend",
+                    "mv_x",
+                    "mv_y",
+                    "mv_l",
+                    "mv_r",
+                    "mv_g",
+                    "mv_b",
+                    "mv_a",
+                    "mv_dx",
+                    "mv_dy",
+                ];
                 let mut structure_static = info.structure_static;
                 if !preset.per_frame_eqs.is_empty()
-                    && l_viz::program_assigns_any(&preset.per_frame_eqs.join("\n"), &["fshader"])
+                    && l_viz::program_assigns_any(
+                        &preset.per_frame_eqs.join("\n"),
+                        FLIP_BREAKING_PER_FRAME_WRITES,
+                    )
                 {
                     structure_static = false;
                 }
@@ -997,5 +1029,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let (_, geo) = generate_milkdrop_compute_modules(&preset, &Default::default());
         let (_, _, structure_static, _) = geo.expect("geometry module composed");
         assert!(structure_static);
+    }
+
+    #[test]
+    fn flip_disabled_when_per_frame_writes_fixed_generator_params() {
+        // Per-frame wave/mv color+position writes feed the fixed-generator
+        // consts upload (geom_consts [16..49)); flip mode cannot observe
+        // them, so the loader must keep such presets dual-path — otherwise
+        // builtin waves / motion vectors render with baked-default colors
+        // (white) and positions.
+        for name in ["wave_r", "wave_g", "mv_a", "wave_x", "wave_brighten"] {
+            let mut preset = bare_preset();
+            preset.per_frame_eqs = vec![format!("{name} = q1 * 0.5;")];
+            let (_, geo) = generate_milkdrop_compute_modules(&preset, &Default::default());
+            let (_, _, structure_static, _) = geo.expect("geometry module composed");
+            assert!(
+                !structure_static,
+                "per-frame {name} write must disable the flip"
+            );
+        }
     }
 }

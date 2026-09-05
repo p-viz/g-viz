@@ -2397,7 +2397,10 @@ impl VisualEffect for MilkDropEffect {
             && self.geometry_structure_static
             && self.geometry_custom_covered;
         let mut flipped = false;
-        let mut plan: Vec<u32> = Vec::new();
+        // Entry-count header first — build_geometry_plan's convention. The
+        // kernel reads n_entries from plan[0]; without this, plan[0] += 1
+        // mutates the first entry's slot and every kernel read shifts.
+        let mut plan: Vec<u32> = vec![0];
         if flip_possible && self.projected_flip_vertex_count(resolution) <= 65536 {
             let mut cursor = 0u32;
             for sh in &self.baked_shapes {
