@@ -176,6 +176,10 @@ pub struct MilkDropEffect {
     /// order: engine `*_init` snapshots per the module's state layout.
     /// Empty when the module keeps no persistent geometry state.
     geometry_state_init: Vec<f32>,
+    /// Shared megabuf buffers (bindings 27/28) for the per-frame/geometry
+    /// compute passes — also bound (read-only) to the per-pixel fragment
+    /// pass so per-pixel megabuf reads observe post-per-frame values.
+    megabuf_buffers: Option<(wgpu::Buffer, wgpu::Buffer)>,
     /// True unless a program assigns a structure-bearing parameter
     /// (shape `sides`/`border_a`/`thickoutline`, wave `samples`).
     geometry_structure_static: bool,
@@ -580,6 +584,7 @@ impl MilkDropEffect {
             per_frame_state_init: Vec::new(),
             per_frame_writes_warp_field: false,
             geometry_compute_wgsl: None,
+            megabuf_buffers: None,
             geometry_state_init: Vec::new(),
             geometry_structure_static: true,
             geometry_custom_covered: true,
@@ -686,6 +691,13 @@ impl MilkDropEffect {
 
     pub fn geom_consts_buffer(&self) -> Option<&wgpu::Buffer> {
         self.geom_consts_buffer.as_ref()
+    }
+
+    /// Shared megabuf buffers `(mb, gm)` for fragment-stage binding
+    /// (per-pixel pass, bindings 27/28). Created in `init()` alongside the
+    /// compute passes.
+    pub fn megabuf_buffers(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
+        self.megabuf_buffers.as_ref().map(|(mb, gm)| (mb, gm))
     }
 
     pub fn dummy_texture(&self) -> &Option<wgpu::Texture> {
@@ -855,6 +867,19 @@ impl MilkDropEffect {
             entries.push(wgpu::BindGroupEntry {
                 binding: 31,
                 resource: consts_buf.as_entire_binding(),
+            });
+        }
+        // Megabuf bindings (contract 27/28): required by the shared MilkDrop
+        // layout (the per-pixel pass reads through them); unused by the blur
+        // shader itself.
+        if let Some((mb_buf, gm_buf)) = self.megabuf_buffers() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: crate::renderer::bindings::BINDING_MEGABUF,
+                resource: mb_buf.as_entire_binding(),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: crate::renderer::bindings::BINDING_GMEGABUF,
+                resource: gm_buf.as_entire_binding(),
             });
         }
 
@@ -1301,6 +1326,9 @@ impl VisualEffect for MilkDropEffect {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Retained for the per-pixel fragment pass (bindings 27/28,
+        // read-only) alongside the compute passes.
+        self.megabuf_buffers = Some((mb_buf.clone(), gm_buf.clone()));
         // Geometry consts buffer — shared with the per-frame module, which
         // aliases its tail as the warp displacement field (binding 35,
         // offset 256 bytes = float 64; layout: [49]=field_valid flag,
@@ -1931,6 +1959,9 @@ impl VisualEffect for MilkDropEffect {
             self.milkdrop_uniform_buffer.as_ref(),
             self.hue_buffer.as_ref(),
             self.geom_consts_buffer.as_ref(),
+            self.megabuf_buffers
+                .as_ref()
+                .map(|(mb, gm)| (mb as &wgpu::Buffer, gm as &wgpu::Buffer)),
             self.sampler.as_ref().expect("sampler set in init()"),
             &self.dummy_texture,
             &self.blur_textures,

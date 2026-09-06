@@ -219,6 +219,26 @@ pub fn create_base_layout_entries(
             },
             count: None,
         });
+        // Megabuf bindings (contract 27/28): fragment-stage read-only view
+        // of the compute passes' buffers, so the per-pixel pass observes
+        // post-per-frame values. Declared here so every MilkDrop fragment
+        // pipeline (warp, per-pixel, composite) shares one layout; shaders
+        // that don't reference them simply ignore the bindings.
+        for binding in [
+            crate::renderer::bindings::BINDING_MEGABUF,
+            crate::renderer::bindings::BINDING_GMEGABUF,
+        ] {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: BINDING_HUE,
             visibility: wgpu::ShaderStages::VERTEX,
@@ -976,6 +996,21 @@ pub fn recreate_milkdrop_bind_groups(
                 entries.push(wgpu::BindGroupEntry {
                     binding: 31,
                     resource: consts_buf.as_entire_binding(),
+                });
+            }
+
+            // Megabuf bindings (contract 27/28): the compute passes'
+            // buffers, read-only in this stage. Required by the shared
+            // layout — the per-pixel pass reads post-per-frame values
+            // through them.
+            if let Some((mb_buf, gm_buf)) = effect.megabuf_buffers() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: crate::renderer::bindings::BINDING_MEGABUF,
+                    resource: mb_buf.as_entire_binding(),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: crate::renderer::bindings::BINDING_GMEGABUF,
+                    resource: gm_buf.as_entire_binding(),
                 });
             }
 
