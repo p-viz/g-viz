@@ -172,6 +172,10 @@ pub struct MilkDropEffect {
     /// P3 geometry compute module + required state slots (shape region
     /// followed by wave region when waves are emitted).
     geometry_compute_wgsl: Option<(String, u32)>,
+    /// Initial contents of the geometry state buffer (binding 32) in buffer
+    /// order: engine `*_init` snapshots per the module's state layout.
+    /// Empty when the module keeps no persistent geometry state.
+    geometry_state_init: Vec<f32>,
     /// True unless a program assigns a structure-bearing parameter
     /// (shape `sides`/`border_a`/`thickoutline`, wave `samples`).
     geometry_structure_static: bool,
@@ -576,6 +580,7 @@ impl MilkDropEffect {
             per_frame_state_init: Vec::new(),
             per_frame_writes_warp_field: false,
             geometry_compute_wgsl: None,
+            geometry_state_init: Vec::new(),
             geometry_structure_static: true,
             geometry_custom_covered: true,
             baked_shapes: Vec::new(),
@@ -621,6 +626,13 @@ impl MilkDropEffect {
         self.geometry_compute_wgsl = Some((wgsl, state_slots));
         self.geometry_structure_static = structure_static;
         self.geometry_custom_covered = custom_covered;
+    }
+
+    /// Attach the geometry module's state-buffer initial contents
+    /// (binding 32, in buffer order — see `resolve_geometry_state_init` in
+    /// the loader). Call before `init()` alongside the compute WGSL.
+    pub fn set_geometry_state_init(&mut self, state: Vec<f32>) {
+        self.geometry_state_init = state;
     }
 
     /// Introspection (tests/diagnostics): whether the P3 geometry compute
@@ -1496,12 +1508,24 @@ impl VisualEffect for MilkDropEffect {
             });
             // consts_buf was created above (shared with the per-frame
             // module's binding-35 alias).
-            let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("{} Shape State", self.name)),
-                size: (state_slots.max(1) as u64 * 4).max(4),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            // Shape/wave state buffer (binding 32): seeded from the engine
+            // `*_init` snapshots when the module keeps persistent state,
+            // zeroed otherwise (WebGPU zero-initializes).
+            let state_buf = if !self.geometry_state_init.is_empty() {
+                use wgpu::util::DeviceExt;
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("{} Shape State", self.name)),
+                    contents: bytemuck::cast_slice(&self.geometry_state_init),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                })
+            } else {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("{} Shape State", self.name)),
+                    size: (state_slots.max(1) as u64 * 4).max(4),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            };
             // wave_data layout (f32 x 2048): [bins_l][bins_r][wave_l][wave_r]
             let wave_data_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{} Wave Data", self.name)),
