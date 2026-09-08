@@ -442,6 +442,16 @@ impl MilkDropEffect {
         );
         consts[3] = w as f32;
         consts[4] = h as f32;
+        consts[5] = if w > 0.0 && h > 0.0 {
+            (h / w).max(1.0) as f32
+        } else {
+            1.0
+        };
+        consts[6] = if w > 0.0 && h > 0.0 {
+            (w / h).max(1.0) as f32
+        } else {
+            1.0
+        };
         for i in 1..=8usize {
             consts[7 + i] = get(&format!("t{i}"), 0.0);
         }
