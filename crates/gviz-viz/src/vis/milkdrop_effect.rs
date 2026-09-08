@@ -1111,8 +1111,10 @@ impl MilkDropEffect {
         pipeline_layout: &wgpu::PipelineLayout,
     ) {
         for level in 0..3 {
-            let w = (config.width >> (level + 1)).max(1);
-            let h = (config.height >> (level + 1)).max(1);
+            // projectM size ladder (user levels blur1/2/3 ≈ 1/4, 1/8, 1/16
+            // of main — NOT 1/2, 1/4, 1/8; see projectm_blur_sizes).
+            let (w, h) =
+                crate::renderer::texture::projectm_blur_sizes(config.width, config.height)[level];
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(&format!("Blur{} Texture", level + 1)),
                 size: wgpu::Extent3d {
@@ -3002,18 +3004,25 @@ mod tests {
     }
 
     #[test]
-    fn test_blur_texture_sizes_halve_per_level() {
-        let (w, h) = (800u32, 600u32);
-        let expected = [(400, 300), (200, 150), (100, 75)];
-        for level in 0..3u32 {
-            let tw = (w >> (level + 1)).max(1);
-            let th = (h >> (level + 1)).max(1);
-            assert_eq!(
-                (tw, th),
-                expected[level as usize],
-                "blur level {level} size mismatch"
-            );
-        }
+    fn test_blur_texture_sizes_follow_projectm_ladder() {
+        // projectM AllocateTextures ladder: user levels ≈ 1/4, 1/8, 1/16
+        // of main with 16×4 block rounding (lifted from t-viz; keep in sync).
+        assert_eq!(
+            crate::renderer::texture::projectm_blur_sizes(800, 600),
+            [(192, 152), (96, 76), (48, 40)]
+        );
+        assert_eq!(
+            crate::renderer::texture::projectm_blur_sizes(1024, 768),
+            [(256, 192), (128, 96), (64, 48)]
+        );
+        assert_eq!(
+            crate::renderer::texture::projectm_blur_sizes(480, 320),
+            [(112, 80), (48, 40), (32, 20)]
+        );
+        assert_eq!(
+            crate::renderer::texture::projectm_blur_sizes(120, 80),
+            [(32, 20), (16, 16), (16, 16)]
+        );
     }
 
     #[test]

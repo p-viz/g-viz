@@ -46,6 +46,36 @@ pub fn padded_bytes_per_row(width: u32, bytes_per_pixel: u32) -> (u32, u32) {
     (unpadded, padded)
 }
 
+/// MilkDrop/projectM blur-chain texture sizes for a main render target of
+/// `(width, height)`: the user-visible levels blur1/2/3.
+///
+/// Faithful port of projectM `BlurTexture::AllocateTextures` (lifted from
+/// t-viz; keep the two in sync): a 6-pass ladder where each pass halves
+/// (min 16) on even passes and passes < 2, then rounds up to 16×4 texel
+/// blocks; user levels are the odd passes (1, 3, 5).
+pub fn projectm_blur_sizes(width: u32, height: u32) -> [(u32, u32); 3] {
+    let mut sizes = [(1, 1); 3];
+    let (mut cw, mut ch) = (width, height);
+    for i in 0..6u32 {
+        if i % 2 == 0 || i < 2 {
+            cw = (cw / 2).max(16);
+            ch = (ch / 2).max(16);
+        }
+        // Integer block rounding, kept byte-for-byte identical to projectM's
+        // `((width + 3) / 16) * 16` form (this is NOT div_ceil semantics).
+        #[allow(clippy::manual_div_ceil)]
+        let (w2, h2) = {
+            let w2 = ((cw + 3) / 16) * 16;
+            let h2 = ((ch + 3) / 4) * 4;
+            (w2, h2)
+        };
+        if i % 2 == 1 {
+            sizes[(i / 2) as usize] = (w2.max(1), h2.max(1));
+        }
+    }
+    sizes
+}
+
 pub fn create_readback_buffer(
     device: &wgpu::Device,
     width: u32,
