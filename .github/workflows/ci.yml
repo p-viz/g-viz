@@ -29,7 +29,11 @@ jobs:
         env:
           L_VIZ_GIT_PAT: ${{ secrets.L_VIZ_GIT_PAT }}
         run: |
-          git config --global url."https://x-access-token:${L_VIZ_GIT_PAT}@github.com/".insteadOf "https://github.com/"
+          if [ -z "$L_VIZ_GIT_PAT" ]; then
+            echo "::error::L_VIZ_GIT_PAT secret is missing or empty"
+            exit 1
+          fi
+          git config --global url."https://x-access-token:${L_VIZ_GIT_PAT}@github.com/p-viz/l-viz".insteadOf "https://github.com/p-viz/l-viz"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -82,7 +86,11 @@ jobs:
         env:
           L_VIZ_GIT_PAT: ${{ secrets.L_VIZ_GIT_PAT }}
         run: |
-          git config --global url."https://x-access-token:${L_VIZ_GIT_PAT}@github.com/".insteadOf "https://github.com/"
+          if [ -z "$L_VIZ_GIT_PAT" ]; then
+            echo "::error::L_VIZ_GIT_PAT secret is missing or empty"
+            exit 1
+          fi
+          git config --global url."https://x-access-token:${L_VIZ_GIT_PAT}@github.com/p-viz/l-viz".insteadOf "https://github.com/p-viz/l-viz"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
