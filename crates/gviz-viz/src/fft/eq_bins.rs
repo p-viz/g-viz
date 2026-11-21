@@ -376,9 +376,9 @@ mod tests {
         assert!((bin_centers.centers[0] - 0.0).abs() < 1e-4);
         assert!((bin_centers.centers[NUM_EQ_BINS - 1] - max_freq).abs() < 1e-4);
 
-        for i in 0..NUM_EQ_BINS {
+        for (i, &center) in bin_centers.centers.iter().enumerate().take(NUM_EQ_BINS) {
             let expected = (i as f32 / (NUM_EQ_BINS - 1) as f32) * max_freq;
-            assert!((bin_centers.centers[i] - expected).abs() < 1e-4);
+            assert!((center - expected).abs() < 1e-4);
         }
     }
 
