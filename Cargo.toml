@@ -61,8 +61,9 @@ rfd = "0.15"
 gviz-shell = { path = "crates/gviz-shell" }
 gviz-viz = { path = "crates/gviz-viz" }
 
-[patch."https://github.com/p-viz/l-viz"]
-l-viz = { path = "../l-viz/crates/l-viz" }
+#Commented out for push to main and potential publish l-viz to crates.io
+#[patch."https://github.com/p-viz/l-viz"]
+#l-viz = { path = "../l-viz/crates/l-viz" }
 
 [profile.dev]
 opt-level = 1
