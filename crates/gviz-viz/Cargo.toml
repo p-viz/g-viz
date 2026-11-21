@@ -20,7 +20,7 @@ realfft = "3"
 # Audio pipeline
 symphonia = { version = "0.6", features = ["mp3", "flac", "ogg", "wav", "isomp4", "aac"] }
 cpal = "0.17"
-ringbuf = "0.4"
+ringbuf = "0.5"
 rubato = "2"
 audioadapter-buffers = "3"
 

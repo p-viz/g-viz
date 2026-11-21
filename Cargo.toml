@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
-repository = "https://github.com/p-viz/l-viz"
+repository = "https://github.com/p-viz/g-viz"
 
 [workspace.dependencies]
 # Serialization (config persistence)
@@ -43,7 +43,7 @@ naga = { version = "30", features = ["glsl-in", "wgsl-out"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 notify = "8"
 regex = "1"
-zip = "2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 evalexpr = "8.0"
 
 # l-viz: contract-targeted transpilation (MilkDrop HLSL, Shadertoy GLSL, ISF)
