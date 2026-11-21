@@ -125,7 +125,8 @@ pub struct MilkDropBorderDraw {
 impl RenderGraphDraw for MilkDropBorderDraw {
     fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, _features: &AudioFeatures) {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..24, 0..1);
+        // 24 vertices for outer border (ob_*) + 24 vertices for inner border (ib_*).
+        pass.draw(0..48, 0..1);
     }
 }
 
@@ -853,6 +854,12 @@ pub fn recreate_milkdrop_bind_groups(
         .as_ref()
         .expect("dummy texture view derived from init");
     let sampler = effect.sampler().expect("sampler set in init()");
+    let repeat_sampler = effect.repeat_sampler().unwrap_or(sampler);
+    let main_sampler = if effect.tex_wrap() {
+        repeat_sampler
+    } else {
+        sampler
+    };
     let bgl = effect
         .bind_group_layout()
         .expect("bind_group_layout set in init()");
@@ -880,7 +887,7 @@ pub fn recreate_milkdrop_bind_groups(
                 },
                 wgpu::BindGroupEntry {
                     binding: 24,
-                    resource: wgpu::BindingResource::Sampler(sampler),
+                    resource: wgpu::BindingResource::Sampler(main_sampler),
                 },
             ],
         });
@@ -975,7 +982,7 @@ pub fn recreate_milkdrop_bind_groups(
             });
             entries.push(wgpu::BindGroupEntry {
                 binding: 24,
-                resource: wgpu::BindingResource::Sampler(sampler),
+                resource: wgpu::BindingResource::Sampler(main_sampler),
             });
 
             if let Some(buf) = md_buf {
@@ -1038,13 +1045,18 @@ pub fn recreate_milkdrop_bind_groups(
                     9 => effect.texpack_texture_view().unwrap_or(dummy_ref),
                     _ => dummy_ref,
                 };
+                let chan_sampler = if (5..=7).contains(&n) {
+                    sampler
+                } else {
+                    repeat_sampler
+                };
                 entries.push(wgpu::BindGroupEntry {
                     binding: (4 + n * 2) as u32,
                     resource: wgpu::BindingResource::TextureView(view),
                 });
                 entries.push(wgpu::BindGroupEntry {
                     binding: (4 + n * 2 + 1) as u32,
-                    resource: wgpu::BindingResource::Sampler(sampler),
+                    resource: wgpu::BindingResource::Sampler(chan_sampler),
                 });
             }
 

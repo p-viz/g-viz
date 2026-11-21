@@ -14,7 +14,7 @@ static TEXTURE_DATA: LazyLock<HashMap<String, &'static [u8]>> = LazyLock::new(||
                 .or_else(|| $name.strip_suffix(".jpeg"))
                 .or_else(|| $name.strip_suffix(".png"))
             {
-                m.insert(stem.to_lowercase(), bytes);
+                m.insert(stem.trim_end_matches('.').to_lowercase(), bytes);
             }
         };
     }
@@ -115,6 +115,7 @@ fn normalize_key(name: &str) -> String {
         .trim_end_matches(".jpg")
         .trim_end_matches(".jpeg")
         .trim_end_matches(".png")
+        .trim_end_matches('.')
         .to_string()
 }
 
@@ -319,5 +320,7 @@ mod tests {
         assert_eq!(normalize_key("CLOUDS.JPEG"), "clouds");
         assert_eq!(normalize_key("Image415.jpg"), "image415");
         assert_eq!(normalize_key("plane.png"), "plane");
+        assert_eq!(normalize_key("OIchess1..jpg"), "oichess1");
+        assert!(TextureRegistry::new().contains("OIchess1"));
     }
 }
