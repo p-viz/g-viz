@@ -125,6 +125,7 @@ pub fn recreate_bind_groups_milkdrop(
     milkdrop_uniform_buffer: Option<&wgpu::Buffer>,
     hue_buffer: Option<&wgpu::Buffer>,
     geom_consts_buffer: Option<&wgpu::Buffer>,
+    megabuf_buffers: Option<(&wgpu::Buffer, &wgpu::Buffer)>,
     sampler: &wgpu::Sampler,
     dummy_texture: &Option<wgpu::Texture>,
     blur_textures: &[Option<(wgpu::Texture, wgpu::TextureView)>],
@@ -179,6 +180,18 @@ pub fn recreate_bind_groups_milkdrop(
         warp_entries.push(wgpu::BindGroupEntry {
             binding: crate::renderer::bindings::BINDING_GEOM_CONSTS,
             resource: consts_buf.as_entire_binding(),
+        });
+    }
+    // Megabuf bindings (contract 27/28, fragment read-only). Required by
+    // the shared MilkDrop layout; the per-pixel pass reads through them.
+    if let Some((mb_buf, gm_buf)) = megabuf_buffers {
+        warp_entries.push(wgpu::BindGroupEntry {
+            binding: crate::renderer::bindings::BINDING_MEGABUF,
+            resource: mb_buf.as_entire_binding(),
+        });
+        warp_entries.push(wgpu::BindGroupEntry {
+            binding: crate::renderer::bindings::BINDING_GMEGABUF,
+            resource: gm_buf.as_entire_binding(),
         });
     }
 
@@ -270,6 +283,17 @@ pub fn recreate_bind_groups_milkdrop(
         comp_entries.push(wgpu::BindGroupEntry {
             binding: crate::renderer::bindings::BINDING_GEOM_CONSTS,
             resource: consts_buf.as_entire_binding(),
+        });
+    }
+    // Megabuf bindings (contract 27/28, fragment read-only) — same as warp.
+    if let Some((mb_buf, gm_buf)) = megabuf_buffers {
+        comp_entries.push(wgpu::BindGroupEntry {
+            binding: crate::renderer::bindings::BINDING_MEGABUF,
+            resource: mb_buf.as_entire_binding(),
+        });
+        comp_entries.push(wgpu::BindGroupEntry {
+            binding: crate::renderer::bindings::BINDING_GMEGABUF,
+            resource: gm_buf.as_entire_binding(),
         });
     }
 

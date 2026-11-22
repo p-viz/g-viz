@@ -132,8 +132,8 @@ impl ShaderUniforms {
         self._ichan_pad = [0u8; 4];
         // Audio texture is 512×2 (from Phase 21)
         self.i_channel_resolution[0] = [512.0, 2.0, 0.0, 0.0];
-        for n in 1..10 {
-            self.i_channel_resolution[n] = [0.0, 0.0, 0.0, 0.0];
+        for slot in self.i_channel_resolution.iter_mut().skip(1) {
+            *slot = [0.0, 0.0, 0.0, 0.0];
         }
         self.i_mouse = [0.0, 0.0, 0.0, 0.0];
         self.i_mouse_button = 0;

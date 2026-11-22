@@ -13,7 +13,10 @@ pub fn read_zip_entry(zip_path: &Path, ext: &str) -> Result<(String, String), St
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed to read zip entry: {}", e))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| format!("Failed to read zip entry name: {}", e))?
+            .into_owned();
         if name.ends_with(ext) && !entry.is_dir() {
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf).map_err(|e| {

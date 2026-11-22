@@ -357,11 +357,10 @@ pub fn parse_milk_file(path: &Path) -> Result<MilkDropPreset, String> {
     preset.per_frame_init_eqs = temp_per_frame_init.into_iter().map(|item| item.1).collect();
     preset.per_frame_eqs = temp_per_frame.into_iter().map(|item| item.1).collect();
     preset.per_vertex_eqs = temp_per_vertex.into_iter().map(|item| item.1).collect();
-    // D-02: per_pixel equations split from per_vertex routing. They are
-    // joined into a single function body at effect compile time and run
-    // on the GPU as a true per-fragment-shader pass.
-    // Join continuation lines: if a per_pixel equation doesn't end with ';',
-    // it's a continuation and should be joined with the next equation.
+    // MilkDrop2/projectM parity: `.milk` files name per-vertex mesh equations
+    // `per_pixel_*`. Join continuation lines and route them into
+    // `per_vertex_eqs` so the 32x24 warp displacement field evaluates them
+    // cleanly without the legacy racing fragment pass.
     let mut joined_per_pixel: Vec<String> = Vec::new();
     for (_idx, eq) in temp_per_pixel {
         let trimmed = eq.trim();
@@ -376,12 +375,14 @@ pub fn parse_milk_file(path: &Path) -> Result<MilkDropPreset, String> {
         }
         joined_per_pixel.push(trimmed.to_string());
     }
-    // Strip trailing semicolons (per_pixel equations already have them)
     let joined_per_pixel: Vec<String> = joined_per_pixel
         .into_iter()
         .map(|eq| eq.trim_end_matches(';').trim().to_string())
         .filter(|eq| !eq.is_empty())
         .collect();
+    preset
+        .per_vertex_eqs
+        .extend(joined_per_pixel.iter().cloned());
     preset.per_pixel_eqs = joined_per_pixel;
 
     for i in 0..4 {

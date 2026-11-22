@@ -110,6 +110,7 @@ fn read_shader_source_from_zip(zip_path: &Path) -> Result<ShaderSource, String> 
             cached_per_pixel_wgsl: None,
             cached_geometry_wgsl: None,
             cached_geometry_state_slots: 0,
+            cached_geometry_state_init: Vec::new(),
             cached_geometry_structure_static: true,
             cached_geometry_custom_covered: true,
             cached_per_frame_wgsl: None,
@@ -165,6 +166,7 @@ fn read_shader_source_from_zip(zip_path: &Path) -> Result<ShaderSource, String> 
         cached_per_frame_state: Vec::new(),
         cached_geometry_wgsl: None,
         cached_geometry_state_slots: 0,
+        cached_geometry_state_init: Vec::new(),
         cached_geometry_structure_static: true,
         cached_geometry_custom_covered: true,
     })
@@ -416,13 +418,23 @@ pub fn read_shader_source(path: &Path) -> Result<ShaderSource, String> {
         cached_per_frame_state: Vec::new(),
         cached_geometry_wgsl: None,
         cached_geometry_state_slots: 0,
+        cached_geometry_state_init: Vec::new(),
         cached_geometry_structure_static: true,
         cached_geometry_custom_covered: true,
     })
 }
 
 type PerFrameModule = (String, Vec<f32>);
-type GeometryModule = (String, u32, bool, bool);
+/// P3 geometry compute module (lifted from t-viz: same shape).
+pub(crate) struct MilkdropGeometryModule {
+    pub wgsl: String,
+    pub state_slots: u32,
+    pub structure_static: bool,
+    pub custom_covered: bool,
+    /// Buffer-indexed state variable layout for seeding the GPU state
+    /// buffer from engine init snapshots (see `resolve_geometry_state_init`).
+    pub state_layout: Vec<l_viz::GeomStateEntry>,
+}
 
 /// Composes the P1 per-frame(+vertex) and P3 geometry compute modules for a
 /// parsed MilkDrop preset. Shared by fresh loads and cached-WGSL reloads so
@@ -435,7 +447,7 @@ type GeometryModule = (String, u32, bool, bool);
 fn generate_milkdrop_compute_modules(
     preset: &super::milkdrop::MilkDropPreset,
     params: &std::collections::HashMap<String, f32>,
-) -> (Option<PerFrameModule>, Option<GeometryModule>) {
+) -> (Option<PerFrameModule>, Option<MilkdropGeometryModule>) {
     // P3: geometry compute module for custom shapes + custom waves. Wave
     // audio (binding 33) is uploaded per frame from the FFT snapshot when
     // the module is active.
@@ -460,23 +472,56 @@ fn generate_milkdrop_compute_modules(
         }
         match l_viz::render_milkdrop_geometry_wgsl(&shape_programs, &wave_programs, params) {
             Ok(info) if !info.wgsl.is_empty() => {
-                // A per-frame write to `fshader` gates the GPU builtin wave
-                // via geom_consts[39], which flip mode cannot observe (the
-                // CPU context is skipped, so the post-per-frame upload never
-                // sees the computed value). Keep such presets dual-path,
-                // where the live upload handles the gating.
+                // Fixed-generator consts (builtin wave + motion vectors) are
+                // uploaded post-per-frame from the CPU context (geom_consts
+                // [16..49)). A per-frame write to any of them never reaches
+                // that upload in flip mode — the CPU context is skipped — so
+                // such presets stay dual-path, where the live upload handles
+                // the computed values. `fshader` (geom_consts[39]) was the
+                // first known member; wave color/position/flag cycling and
+                // mv_* motion/color are the common cases (e.g. per-frame
+                // wave_r/g/b color sweeps rendering baked-white lines).
+                const FLIP_BREAKING_PER_FRAME_WRITES: &[&str] = &[
+                    "fshader",
+                    "wave_r",
+                    "wave_g",
+                    "wave_b",
+                    "wave_a",
+                    "wave_x",
+                    "wave_y",
+                    "wave_mystery",
+                    "wave_usedots",
+                    "wave_thick",
+                    "wave_additive",
+                    "wave_brighten",
+                    "modwavealphastart",
+                    "modwavealphaend",
+                    "mv_x",
+                    "mv_y",
+                    "mv_l",
+                    "mv_r",
+                    "mv_g",
+                    "mv_b",
+                    "mv_a",
+                    "mv_dx",
+                    "mv_dy",
+                ];
                 let mut structure_static = info.structure_static;
                 if !preset.per_frame_eqs.is_empty()
-                    && l_viz::program_assigns_any(&preset.per_frame_eqs.join("\n"), &["fshader"])
+                    && l_viz::program_assigns_any(
+                        &preset.per_frame_eqs.join("\n"),
+                        FLIP_BREAKING_PER_FRAME_WRITES,
+                    )
                 {
                     structure_static = false;
                 }
-                geometry = Some((
-                    info.wgsl,
-                    info.state_slots,
+                geometry = Some(MilkdropGeometryModule {
+                    wgsl: info.wgsl,
+                    state_slots: info.state_slots,
                     structure_static,
-                    info.custom_generators_covered,
-                ));
+                    custom_covered: info.custom_generators_covered,
+                    state_layout: info.state_layout,
+                });
             }
             Ok(_) => {}
             Err(e) => tracing::warn!("geometry compute WGSL emission failed: {e}"),
@@ -488,7 +533,7 @@ fn generate_milkdrop_compute_modules(
     // (binding 34) so non-standard variables carry across frames like the
     // CPU engine's context scope.
     let mut per_frame = None;
-    if !preset.per_frame_eqs.is_empty() {
+    if !preset.per_frame_eqs.is_empty() || !preset.per_vertex_eqs.is_empty() {
         let per_vertex_src = if preset.per_vertex_eqs.is_empty() {
             None
         } else {
@@ -509,6 +554,39 @@ fn generate_milkdrop_compute_modules(
     (per_frame, geometry)
 }
 
+/// Seed values for the geometry state buffer (binding 32) in buffer order:
+/// engine `*_init` snapshots per the module's state layout, with
+/// main-context-then-zero fallback — mirroring the CPU engine's
+/// chained-read rule (init scope, then shared inputs, then zero). The
+/// engine must be fresh (no frames run) so its main context still holds
+/// the post-`per_frame_init` values; init snapshots themselves are
+/// immutable after construction.
+///
+/// `pub` for test/harness use (mirrors t-viz).
+pub fn resolve_geometry_state_init(
+    engine: &super::MathEngine,
+    layout: &[l_viz::GeomStateEntry],
+    state_slots: u32,
+) -> Vec<f32> {
+    let mut init = vec![0.0f32; state_slots as usize];
+    if layout.is_empty() {
+        return init;
+    }
+    let ctx = engine.context_scope();
+    for e in layout {
+        let v = match e.origin {
+            l_viz::GeomStateOrigin::Shape(s) => engine.shape_init_value(s as usize, &e.var),
+            l_viz::GeomStateOrigin::Wave(w) => engine.wave_init_value(w as usize, &e.var),
+        }
+        .or_else(|| ctx.get_opt(e.var.as_str()))
+        .unwrap_or(0.0);
+        if let Some(slot) = init.get_mut(e.index as usize) {
+            *slot = v as f32;
+        }
+    }
+    init
+}
+
 /// Load a shader as a DynamicEffect, handling all format variants.
 ///
 /// Returns `Ok(DynamicEffect)` if the shader compiled successfully,
@@ -525,6 +603,7 @@ pub fn load_shader_as_effect(
     let mut per_pixel_wgsl = None;
     let mut per_frame_compute_wgsl = None;
     let mut geometry_wgsl: Option<(String, u32)> = None;
+    let mut geometry_layout: Vec<l_viz::GeomStateEntry> = Vec::new();
     let mut isf_metadata = shader_source.isf_metadata.clone();
     let mut shadertoy_metadata = shader_source.shadertoy_metadata.clone();
     if isf_metadata.is_some() {
@@ -558,12 +637,13 @@ pub fn load_shader_as_effect(
                 shader_source.cached_per_frame_state = state.clone();
             }
             per_frame_compute_wgsl = pf_module.map(|(w, _)| w);
-            if let Some((w, slots, structure_static, custom_covered)) = &geo_wgsl {
-                shader_source.cached_geometry_wgsl = Some(w.clone());
-                shader_source.cached_geometry_state_slots = *slots;
-                shader_source.cached_geometry_structure_static = *structure_static;
-                shader_source.cached_geometry_custom_covered = *custom_covered;
-                geometry_wgsl = Some((w.clone(), *slots));
+            if let Some(m) = &geo_wgsl {
+                shader_source.cached_geometry_wgsl = Some(m.wgsl.clone());
+                shader_source.cached_geometry_state_slots = m.state_slots;
+                shader_source.cached_geometry_structure_static = m.structure_static;
+                shader_source.cached_geometry_custom_covered = m.custom_covered;
+                geometry_wgsl = Some((m.wgsl.clone(), m.state_slots));
+                geometry_layout = m.state_layout.clone();
             }
 
             let engine = super::MathEngine::new(
@@ -576,6 +656,14 @@ pub fn load_shader_as_effect(
                 &preset.custom_shape_init_eqs,
                 &preset.custom_shape_per_frame_eqs,
                 params,
+            );
+            // Geometry state init snapshot (fresh engine: init snapshots +
+            // post-per_frame_init context are exact). Regenerated alongside
+            // the modules so reused effects never bind zeroed state.
+            shader_source.cached_geometry_state_init = resolve_geometry_state_init(
+                &engine,
+                &geometry_layout,
+                shader_source.cached_geometry_state_slots,
             );
             math_engine = Some(engine);
         }
@@ -635,20 +723,14 @@ pub fn load_shader_as_effect(
                     params.insert(k.clone(), *v);
                 }
 
-                // P1: per-frame equations as a contract compute module
-                // (RENDER-CONTRACT 2.1). Dispatch is the default path (post
-                // 2026-08-27, `T_VIZ_GPU_PER_FRAME=0` forces legacy CPU
-                // fallback); the CPU engine is retained only for
-                // structure-mutating fallback and parity reference. Generated
-                // before `params` moves into the MathEngine.
-                // P1/P3 compute modules (per-frame+vertex dispatch, geometry
-                // kernel). Generated before `params` moves into the
-                // MathEngine; dispatch is the default path (post 2026-08-27,
-                // `T_VIZ_GPU_PER_FRAME=0` forces CPU fallback) with the CPU
-                // engine remaining only for structure-mutating fallback
-                // (RENDER-CONTRACT
-                // 2.1). The per-frame module bakes the per_frame_init Q
-                // reset values via `_with_init`.
+                // P1/P3 compute modules (per-frame+vertex dispatch,
+                // geometry kernel), RENDER-CONTRACT 2.1. The GPU dispatch is
+                // unconditional (post 2026-08-30; the env-var gate is
+                // retired); the CPU engine remains only for
+                // structure-mutating fallback, host-side params and parity
+                // reference. Generated before `params` moves into the
+                // MathEngine. The per-frame module bakes the per_frame_init
+                // Q reset values via `_with_init`.
                 {
                     let (pf_module, geo_wgsl) = generate_milkdrop_compute_modules(&preset, &params);
                     if let Some((w, state)) = &pf_module {
@@ -656,12 +738,13 @@ pub fn load_shader_as_effect(
                         shader_source.cached_per_frame_state = state.clone();
                     }
                     per_frame_compute_wgsl = pf_module.map(|(w, _)| w);
-                    if let Some((w, slots, structure_static, custom_covered)) = &geo_wgsl {
-                        shader_source.cached_geometry_wgsl = Some(w.clone());
-                        shader_source.cached_geometry_state_slots = *slots;
-                        shader_source.cached_geometry_structure_static = *structure_static;
-                        shader_source.cached_geometry_custom_covered = *custom_covered;
-                        geometry_wgsl = Some((w.clone(), *slots));
+                    if let Some(m) = &geo_wgsl {
+                        shader_source.cached_geometry_wgsl = Some(m.wgsl.clone());
+                        shader_source.cached_geometry_state_slots = m.state_slots;
+                        shader_source.cached_geometry_structure_static = m.structure_static;
+                        shader_source.cached_geometry_custom_covered = m.custom_covered;
+                        geometry_wgsl = Some((m.wgsl.clone(), m.state_slots));
+                        geometry_layout = m.state_layout.clone();
                     }
                 }
 
@@ -675,6 +758,12 @@ pub fn load_shader_as_effect(
                     &preset.custom_shape_init_eqs,
                     &preset.custom_shape_per_frame_eqs,
                     params,
+                );
+                // Geometry state init snapshot (fresh engine — see above).
+                shader_source.cached_geometry_state_init = resolve_geometry_state_init(
+                    &engine,
+                    &geometry_layout,
+                    shader_source.cached_geometry_state_slots,
                 );
                 math_engine = Some(engine);
 
@@ -738,6 +827,9 @@ pub fn load_shader_as_effect(
                 shader_source.cached_geometry_structure_static,
                 shader_source.cached_geometry_custom_covered,
             );
+            if !shader_source.cached_geometry_state_init.is_empty() {
+                e.set_geometry_state_init(shader_source.cached_geometry_state_init.clone());
+            }
         }
         if let Some(name) = texpack_texture {
             e.set_texpack_texture_name(Some(name));
@@ -931,6 +1023,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             cached_per_pixel_wgsl: None,
             cached_geometry_wgsl: None,
             cached_geometry_state_slots: 0,
+            cached_geometry_state_init: Vec::new(),
             cached_geometry_structure_static: true,
             cached_geometry_custom_covered: true,
             cached_per_frame_wgsl: None,
@@ -992,7 +1085,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let mut preset = bare_preset();
         preset.per_frame_eqs = vec!["fshader = q1 * 2;".to_string()];
         let (_, geo) = generate_milkdrop_compute_modules(&preset, &Default::default());
-        let (_, _, structure_static, _) = geo.expect("geometry module composed");
+        let m = geo.expect("geometry module composed");
+        let structure_static = m.structure_static;
         assert!(
             !structure_static,
             "per-frame fshader write must disable the flip"
@@ -1001,7 +1095,28 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // The same program without an fshader write keeps the flip eligible.
         preset.per_frame_eqs = vec!["zoom = zoom + 0.001;".to_string()];
         let (_, geo) = generate_milkdrop_compute_modules(&preset, &Default::default());
-        let (_, _, structure_static, _) = geo.expect("geometry module composed");
+        let m = geo.expect("geometry module composed");
+        let structure_static = m.structure_static;
         assert!(structure_static);
+    }
+
+    #[test]
+    fn flip_disabled_when_per_frame_writes_fixed_generator_params() {
+        // Per-frame wave/mv color+position writes feed the fixed-generator
+        // consts upload (geom_consts [16..49)); flip mode cannot observe
+        // them, so the loader must keep such presets dual-path — otherwise
+        // builtin waves / motion vectors render with baked-default colors
+        // (white) and positions.
+        for name in ["wave_r", "wave_g", "mv_a", "wave_x", "wave_brighten"] {
+            let mut preset = bare_preset();
+            preset.per_frame_eqs = vec![format!("{name} = q1 * 0.5;")];
+            let (_, geo) = generate_milkdrop_compute_modules(&preset, &Default::default());
+            let m = geo.expect("geometry module composed");
+            let structure_static = m.structure_static;
+            assert!(
+                !structure_static,
+                "per-frame {name} write must disable the flip"
+            );
+        }
     }
 }

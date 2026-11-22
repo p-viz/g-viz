@@ -2,8 +2,8 @@ use super::VisualEffect;
 use crate::fft::features::AudioFeatures;
 use crate::renderer::pipeline;
 use crate::renderer::{
-    CompositeGridDraw, FullscreenQuadDraw, NodeInput, PassLoadOp, RenderConfig, RenderGraph,
-    RenderGraphNode, ShaderUniforms,
+    CompositeGridDraw, NodeInput, PassLoadOp, RenderConfig, RenderGraph, RenderGraphNode,
+    ShaderUniforms,
 };
 use crate::shaders::{
     DynamicDrawCall, EngineAudio, GeomDrawSource, GeometryVertex, MathEngine, WarpVertex,
@@ -47,8 +47,12 @@ struct BakedShapeDraw {
 }
 
 static SHARED_NOISE_TEXTURES: Mutex<Option<NoiseTextures>> = Mutex::new(None);
+static SHARED_NOISE_UPLOADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static SHARED_RAND_TEXTURES: Mutex<Option<Vec<(wgpu::Texture, wgpu::TextureView)>>> =
     Mutex::new(None);
+static SHARED_RAND_UPLOADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Baked custom-wave draw structure (flip mode).
 #[derive(Clone, Copy)]
@@ -84,6 +88,7 @@ pub struct MilkDropEffect {
     uniforms: ShaderUniforms,
     dummy_texture: Option<wgpu::Texture>,
     sampler: Option<wgpu::Sampler>,
+    repeat_sampler: Option<wgpu::Sampler>,
     math_engine: MathEngine,
     milkdrop_uniform_buffer: Option<wgpu::Buffer>,
     vertex_buffer: Option<Arc<wgpu::Buffer>>,
@@ -100,6 +105,7 @@ pub struct MilkDropEffect {
     geom_pipelines: Option<Arc<GeometryPipelines>>,
     decay_factor: f32,
     border_vertex_buffer: Option<Arc<wgpu::Buffer>>,
+    border_active: bool,
     milkdrop_pipelines: Option<MilkDropPipelines>,
     warp_bind_group: Option<wgpu::BindGroup>,
     composite_bind_group: Option<wgpu::BindGroup>,
@@ -172,6 +178,14 @@ pub struct MilkDropEffect {
     /// P3 geometry compute module + required state slots (shape region
     /// followed by wave region when waves are emitted).
     geometry_compute_wgsl: Option<(String, u32)>,
+    /// Initial contents of the geometry state buffer (binding 32) in buffer
+    /// order: engine `*_init` snapshots per the module's state layout.
+    /// Empty when the module keeps no persistent geometry state.
+    geometry_state_init: Vec<f32>,
+    /// Shared megabuf buffers (bindings 27/28) for the per-frame/geometry
+    /// compute passes — also bound (read-only) to the per-pixel fragment
+    /// pass so per-pixel megabuf reads observe post-per-frame values.
+    megabuf_buffers: Option<(wgpu::Buffer, wgpu::Buffer)>,
     /// True unless a program assigns a structure-bearing parameter
     /// (shape `sides`/`border_a`/`thickoutline`, wave `samples`).
     geometry_structure_static: bool,
@@ -301,11 +315,10 @@ impl MilkDropEffect {
     /// Builtin-wave smoothed vertex counts per draw range, mirroring the CPU
     /// mode bodies exactly (pure arithmetic — no equations involved).
     fn builtin_wave_draw_counts(&self, resolution: (u32, u32)) -> Vec<u32> {
-        let fshader = self.math_engine.get_param_float("fshader", 0.0);
         let wave_a = self
             .math_engine
             .get_param_float("wave_a", crate::config::get_milkdrop_default("fwavealpha"));
-        if fshader >= 1.0 || wave_a <= 0.0 {
+        if wave_a <= 0.0 {
             return Vec::new();
         }
         let raw = self.math_engine.get_param_float("nwavemode", 0.0);
@@ -434,6 +447,8 @@ impl MilkDropEffect {
         );
         consts[3] = w as f32;
         consts[4] = h as f32;
+        consts[5] = 1.0;
+        consts[6] = 1.0;
         for i in 1..=8usize {
             consts[7 + i] = get(&format!("t{i}"), 0.0);
         }
@@ -526,6 +541,7 @@ impl MilkDropEffect {
             uniforms: ShaderUniforms::zeroed(),
             dummy_texture: None,
             sampler: None,
+            repeat_sampler: None,
             math_engine,
             milkdrop_uniform_buffer: None,
             vertex_buffer: None,
@@ -538,6 +554,7 @@ impl MilkDropEffect {
             geom_pipelines: None,
             decay_factor: 1.0,
             border_vertex_buffer: None,
+            border_active: false,
             milkdrop_pipelines: None,
             warp_bind_group: None,
             composite_bind_group: None,
@@ -576,6 +593,8 @@ impl MilkDropEffect {
             per_frame_state_init: Vec::new(),
             per_frame_writes_warp_field: false,
             geometry_compute_wgsl: None,
+            megabuf_buffers: None,
+            geometry_state_init: Vec::new(),
             geometry_structure_static: true,
             geometry_custom_covered: true,
             baked_shapes: Vec::new(),
@@ -623,15 +642,11 @@ impl MilkDropEffect {
         self.geometry_custom_covered = custom_covered;
     }
 
-    /// GPU per-frame / geometry compute is now the default path (post
-    /// 2026-08-27). The `T_VIZ_GPU_PER_FRAME` env var is retained only as
-    /// an opt-out for tests/diagnostics: `0`/`false`/`off` forces the
-    /// legacy CPU fallback, any other value or unset enables GPU.
-    fn gpu_per_frame_enabled() -> bool {
-        !matches!(
-            std::env::var("T_VIZ_GPU_PER_FRAME"),
-            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-        )
+    /// Attach the geometry module's state-buffer initial contents
+    /// (binding 32, in buffer order — see `resolve_geometry_state_init` in
+    /// the loader). Call before `init()` alongside the compute WGSL.
+    pub fn set_geometry_state_init(&mut self, state: Vec<f32>) {
+        self.geometry_state_init = state;
     }
 
     /// Introspection (tests/diagnostics): whether the P3 geometry compute
@@ -656,9 +671,9 @@ impl MilkDropEffect {
             .map(|(wgsl, ..)| wgsl.as_str())
     }
     /// Whether the P1 per-frame compute pipeline was created for this
-    /// effect (requires per-frame equations; always enabled post 2026-08-27,
-    /// `T_VIZ_GPU_PER_FRAME=0` forces legacy CPU fallback). Introspection
-    /// for tests and hosts.
+    /// effect (requires per-frame equations; the GPU path is unconditional
+    /// post 2026-08-30 — the env-var gate is retired). Introspection for
+    /// tests and hosts.
     pub fn per_frame_compute_active(&self) -> bool {
         self.per_frame_compute_pipeline.is_some()
     }
@@ -687,12 +702,27 @@ impl MilkDropEffect {
         self.geom_consts_buffer.as_ref()
     }
 
+    /// Shared megabuf buffers `(mb, gm)` for fragment-stage binding
+    /// (per-pixel pass, bindings 27/28). Created in `init()` alongside the
+    /// compute passes.
+    pub fn megabuf_buffers(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
+        self.megabuf_buffers.as_ref().map(|(mb, gm)| (mb, gm))
+    }
+
     pub fn dummy_texture(&self) -> &Option<wgpu::Texture> {
         &self.dummy_texture
     }
 
     pub fn sampler(&self) -> Option<&wgpu::Sampler> {
         self.sampler.as_ref()
+    }
+
+    pub fn repeat_sampler(&self) -> Option<&wgpu::Sampler> {
+        self.repeat_sampler.as_ref()
+    }
+
+    pub fn tex_wrap(&self) -> bool {
+        self.math_engine.get_param_float("btexwrap", 1.0) != 0.0
     }
 
     pub fn blur_textures(&self) -> &[Option<(wgpu::Texture, wgpu::TextureView)>] {
@@ -856,6 +886,19 @@ impl MilkDropEffect {
                 resource: consts_buf.as_entire_binding(),
             });
         }
+        // Megabuf bindings (contract 27/28): required by the shared MilkDrop
+        // layout (the per-pixel pass reads through them); unused by the blur
+        // shader itself.
+        if let Some((mb_buf, gm_buf)) = self.megabuf_buffers() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: crate::renderer::bindings::BINDING_MEGABUF,
+                resource: mb_buf.as_entire_binding(),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: crate::renderer::bindings::BINDING_GMEGABUF,
+                resource: gm_buf.as_entire_binding(),
+            });
+        }
 
         for n in 0..10 {
             let tex_binding = (4 + n * 2) as u32;
@@ -882,29 +925,54 @@ impl MilkDropEffect {
         })
     }
 
-    fn write_spectrum_noise_2d(
+    fn noise_hash_u8(x: u32, y: u32, z: u32, ch: u32, seed: u64) -> u8 {
+        let mut h = seed
+            ^ (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (z as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ (ch as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((h ^ (h >> 31)) >> 56) as u8
+    }
+
+    /// MilkDrop2-faithful static 4-channel RGBA periodic noise texture.
+    /// `grid_size == size` gives crisp white noise (`noise_lq`); smaller
+    /// `grid_size` bilinearly upscales a periodic lattice (`noise_mq`/`hq`).
+    fn write_static_noise_2d(
         queue: &wgpu::Queue,
         tex: &wgpu::Texture,
-        width: u32,
-        height: u32,
-        bins: &[f32; 512],
+        size: u32,
+        grid_size: u32,
+        seed: u64,
     ) {
-        let pixel_count = (width * height) as usize;
-        let mut data = vec![0u8; pixel_count * 4];
-        let bins_per_col = 512.0 / width as f32;
-        for y in 0..height {
-            for x in 0..width {
-                let bin_idx = ((x as f32) * bins_per_col) as usize;
-                let bin_val = bins[bin_idx.min(511)];
-                let h = ((x as u64) | ((y as u64) << 16)).wrapping_mul(0x9E3779B97F4A7C15);
-                let noise_base = ((h >> 32) as u32) as f32 / 4294967296.0;
-                let noise = noise_base * (0.3 + bin_val * 0.7);
-                let pixel = (noise * 255.0).clamp(0.0, 255.0) as u8;
-                let idx = ((y * width + x) * 4) as usize;
-                data[idx] = pixel;
-                data[idx + 1] = pixel;
-                data[idx + 2] = pixel;
-                data[idx + 3] = 255;
+        let mut data = vec![0u8; (size * size * 4) as usize];
+        let g = grid_size.max(1);
+        for y in 0..size {
+            let gy_f = (y as f32 / size as f32) * g as f32;
+            let gy0 = (gy_f.floor() as u32) % g;
+            let gy1 = (gy0 + 1) % g;
+            let fy = gy_f - gy_f.floor();
+            for x in 0..size {
+                let gx_f = (x as f32 / size as f32) * g as f32;
+                let gx0 = (gx_f.floor() as u32) % g;
+                let gx1 = (gx0 + 1) % g;
+                let fx = gx_f - gx_f.floor();
+                let idx = ((y * size + x) * 4) as usize;
+                for ch in 0..4u32 {
+                    let v = if g == size {
+                        Self::noise_hash_u8(x, y, 0, ch, seed)
+                    } else {
+                        let c00 = Self::noise_hash_u8(gx0, gy0, 0, ch, seed) as f32;
+                        let c10 = Self::noise_hash_u8(gx1, gy0, 0, ch, seed) as f32;
+                        let c01 = Self::noise_hash_u8(gx0, gy1, 0, ch, seed) as f32;
+                        let c11 = Self::noise_hash_u8(gx1, gy1, 0, ch, seed) as f32;
+                        let top = c00 + (c10 - c00) * fx;
+                        let bot = c01 + (c11 - c01) * fx;
+                        (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8
+                    };
+                    data[idx + ch as usize] = v;
+                }
             }
         }
         queue.write_texture(
@@ -917,45 +985,35 @@ impl MilkDropEffect {
             &data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
+                bytes_per_row: Some(size * 4),
+                rows_per_image: Some(size),
             },
             wgpu::Extent3d {
-                width,
-                height,
+                width: size,
+                height: size,
                 depth_or_array_layers: 1,
             },
         );
     }
 
-    fn write_spectrum_noise_volume_atlas(
+    fn write_static_noise_volume_atlas(
         queue: &wgpu::Queue,
         tex: &wgpu::Texture,
         tile_size: u32,
         num_slices: u32,
-        bins: &[f32; 512],
+        seed: u64,
     ) {
         let atlas_width = tile_size * num_slices;
         let atlas_height = tile_size;
-        let pixel_count = (atlas_width * atlas_height) as usize;
-        let mut data = vec![0u8; pixel_count * 4];
-        let bins_per_slice = 512.0 / num_slices as f32;
+        let mut data = vec![0u8; (atlas_width * atlas_height * 4) as usize];
         for z in 0..num_slices {
-            let bin_idx = (z as f32 * bins_per_slice) as usize;
-            let bin_val = bins[bin_idx.min(511)];
             for y in 0..tile_size {
                 for x in 0..tile_size {
-                    let h = ((x as u64) | ((y as u64) << 16) | ((z as u64) << 32))
-                        .wrapping_mul(0x9E3779B97F4A7C15);
-                    let noise_base = ((h >> 32) as u32) as f32 / 4294967296.0;
-                    let noise = noise_base * (0.3 + bin_val * 0.7);
-                    let pixel = (noise * 255.0).clamp(0.0, 255.0) as u8;
                     let atlas_x = x + z * tile_size;
                     let idx = ((y * atlas_width + atlas_x) * 4) as usize;
-                    data[idx] = pixel;
-                    data[idx + 1] = pixel;
-                    data[idx + 2] = pixel;
-                    data[idx + 3] = 255;
+                    for ch in 0..4u32 {
+                        data[idx + ch as usize] = Self::noise_hash_u8(x, y, z, ch, seed);
+                    }
                 }
             }
         }
@@ -975,6 +1033,61 @@ impl MilkDropEffect {
             wgpu::Extent3d {
                 width: atlas_width,
                 height: atlas_height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Populate a `sampler_randNN` texture with tileable multi-octave colorful RGBA.
+    fn write_static_rand_texture(queue: &wgpu::Queue, tex: &wgpu::Texture, size: u32, slot: u64) {
+        let seed_a =
+            0x5241_4E44_0000_0001u64.wrapping_add(slot.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let seed_b = seed_a ^ 0xA5A5_5A5A_F0F0_0F0Fu64;
+        let mut data = vec![0u8; (size * size * 4) as usize];
+        let sample_octave = |x: u32, y: u32, g: u32, ch: u32, seed: u64| -> f32 {
+            let gy_f = (y as f32 / size as f32) * g as f32;
+            let gy0 = (gy_f.floor() as u32) % g;
+            let gy1 = (gy0 + 1) % g;
+            let fy = gy_f - gy_f.floor();
+            let gx_f = (x as f32 / size as f32) * g as f32;
+            let gx0 = (gx_f.floor() as u32) % g;
+            let gx1 = (gx0 + 1) % g;
+            let fx = gx_f - gx_f.floor();
+            let c00 = Self::noise_hash_u8(gx0, gy0, 0, ch, seed) as f32;
+            let c10 = Self::noise_hash_u8(gx1, gy0, 0, ch, seed) as f32;
+            let c01 = Self::noise_hash_u8(gx0, gy1, 0, ch, seed) as f32;
+            let c11 = Self::noise_hash_u8(gx1, gy1, 0, ch, seed) as f32;
+            let top = c00 + (c10 - c00) * fx;
+            let bot = c01 + (c11 - c01) * fx;
+            top + (bot - top) * fy
+        };
+        for y in 0..size {
+            for x in 0..size {
+                let idx = ((y * size + x) * 4) as usize;
+                for ch in 0..3u32 {
+                    let v = 0.65 * sample_octave(x, y, 8, ch, seed_a)
+                        + 0.35 * sample_octave(x, y, 16, ch, seed_b);
+                    data[idx + ch as usize] = v.round().clamp(0.0, 255.0) as u8;
+                }
+                data[idx + 3] = 255;
+            }
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size * 4),
+                rows_per_image: Some(size),
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
                 depth_or_array_layers: 1,
             },
         );
@@ -1084,9 +1197,11 @@ impl MilkDropEffect {
         config: &RenderConfig,
         pipeline_layout: &wgpu::PipelineLayout,
     ) {
-        for level in 0..3 {
-            let w = (config.width >> (level + 1)).max(1);
-            let h = (config.height >> (level + 1)).max(1);
+        for (level, slot) in self.blur_textures.iter_mut().enumerate().take(3) {
+            // projectM size ladder (user levels blur1/2/3 ≈ 1/4, 1/8, 1/16
+            // of main — NOT 1/2, 1/4, 1/8; see projectm_blur_sizes).
+            let (w, h) =
+                crate::renderer::texture::projectm_blur_sizes(config.width, config.height)[level];
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(&format!("Blur{} Texture", level + 1)),
                 size: wgpu::Extent3d {
@@ -1103,7 +1218,7 @@ impl MilkDropEffect {
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.blur_textures[level] = Some((tex, view));
+            *slot = Some((tex, view));
         }
 
         let vs_src = r#"
@@ -1296,10 +1411,13 @@ impl VisualEffect for MilkDropEffect {
         });
         let gm_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("{} Gmegabuf", self.name)),
-            size: (l_viz::milkdrop_engine::nseel2::MEGABUF_SLOTS * 4) as u64,
+            size: (l_viz::milkdrop_engine::nseel2::GMEGABUF_TOTAL_SLOTS * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Retained for the per-pixel fragment pass (bindings 27/28,
+        // read-only) alongside the compute passes.
+        self.megabuf_buffers = Some((mb_buf.clone(), gm_buf.clone()));
         // Geometry consts buffer — shared with the per-frame module, which
         // aliases its tail as the warp displacement field (binding 35,
         // offset 256 bytes = float 64; layout: [49]=field_valid flag,
@@ -1319,13 +1437,11 @@ impl VisualEffect for MilkDropEffect {
             .is_some_and(|w| w.contains("@binding(35)"));
         self.per_frame_writes_warp_field = consts_writes_warp_field;
 
-        if Self::gpu_per_frame_enabled()
-            && let (Some(wgsl), Some(ubo), Some(q_buf)) = (
-                self.per_frame_compute_wgsl.clone(),
-                self.uniform_buffer.as_ref(),
-                self.milkdrop_uniform_buffer.as_ref(),
-            )
-        {
+        if let (Some(wgsl), Some(ubo), Some(q_buf)) = (
+            self.per_frame_compute_wgsl.clone(),
+            self.uniform_buffer.as_ref(),
+            self.milkdrop_uniform_buffer.as_ref(),
+        ) {
             // Persistent user-state buffer (binding 34): present only when
             // the composed module declares it, initialized from the baked
             // default/preset values derived at load time.
@@ -1479,17 +1595,15 @@ impl VisualEffect for MilkDropEffect {
             tracing::info!("preset '{}': GPU per-frame compute active", self.name);
         }
 
-        // P3 geometry compute path (same flag). Writes the shape + custom
-        // wave portions of the vertex stream into a GPU-side f32 buffer
-        // using the CPU draw plan; persistent shape/wave state lives in a
-        // single storage buffer, and wave audio is uploaded per frame.
-        if Self::gpu_per_frame_enabled()
-            && let (Some((wgsl, state_slots)), Some(ubo), Some(q_buf)) = (
-                self.geometry_compute_wgsl.clone(),
-                self.uniform_buffer.as_ref(),
-                self.milkdrop_uniform_buffer.as_ref(),
-            )
-        {
+        // P3 geometry compute path. Writes the shape + custom wave portions
+        // of the vertex stream into a GPU-side f32 buffer using the CPU draw
+        // plan; persistent shape/wave state lives in a single storage
+        // buffer, and wave audio is uploaded per frame.
+        if let (Some((wgsl, state_slots)), Some(ubo), Some(q_buf)) = (
+            self.geometry_compute_wgsl.clone(),
+            self.uniform_buffer.as_ref(),
+            self.milkdrop_uniform_buffer.as_ref(),
+        ) {
             // The compute pass writes the SAME buffer the render graph draws
             // from (VERTEX|STORAGE usage) — no copy-back needed. In dual
             // mode the CPU upload lands first on the queue timeline and the
@@ -1511,12 +1625,24 @@ impl VisualEffect for MilkDropEffect {
             });
             // consts_buf was created above (shared with the per-frame
             // module's binding-35 alias).
-            let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("{} Shape State", self.name)),
-                size: (state_slots.max(1) as u64 * 4).max(4),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            // Shape/wave state buffer (binding 32): seeded from the engine
+            // `*_init` snapshots when the module keeps persistent state,
+            // zeroed otherwise (WebGPU zero-initializes).
+            let state_buf = if !self.geometry_state_init.is_empty() {
+                use wgpu::util::DeviceExt;
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("{} Shape State", self.name)),
+                    contents: bytemuck::cast_slice(&self.geometry_state_init),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                })
+            } else {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("{} Shape State", self.name)),
+                    size: (state_slots.max(1) as u64 * 4).max(4),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            };
             // wave_data layout (f32 x 2048): [bins_l][bins_r][wave_l][wave_r]
             let wave_data_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{} Wave Data", self.name)),
@@ -1837,6 +1963,8 @@ impl VisualEffect for MilkDropEffect {
         ));
         let sampler = pipeline::create_linear_sampler(device);
         self.sampler = Some(sampler);
+        let repeat_sampler = pipeline::create_repeat_sampler(device);
+        self.repeat_sampler = Some(repeat_sampler);
 
         // Bind the geometry texture group with a placeholder view; it is
         // refreshed with the real feedback view on every rebind (before any
@@ -1922,6 +2050,9 @@ impl VisualEffect for MilkDropEffect {
             self.milkdrop_uniform_buffer.as_ref(),
             self.hue_buffer.as_ref(),
             self.geom_consts_buffer.as_ref(),
+            self.megabuf_buffers
+                .as_ref()
+                .map(|(mb, gm)| (mb as &wgpu::Buffer, gm as &wgpu::Buffer)),
             self.sampler.as_ref().expect("sampler set in init()"),
             &self.dummy_texture,
             &self.blur_textures,
@@ -1969,18 +2100,12 @@ impl VisualEffect for MilkDropEffect {
 
         let mut graph = RenderGraph::new();
         if let Some(mp) = self.milkdrop_pipelines.take() {
-            if let Some(per_pixel_pipeline) = mp.per_pixel_pipeline {
-                let per_pixel_node = RenderGraphNode {
-                    name: "Per-Pixel Pass".to_string(),
-                    pipeline: Some(per_pixel_pipeline),
-                    bind_group: None,
-                    output: Some("feedback".to_string()),
-                    inputs: vec![],
-                    load_op: PassLoadOp::Clear(wgpu::Color::BLACK),
-                    draw_call: Box::new(FullscreenQuadDraw),
-                };
-                graph.add_node(per_pixel_node);
-            }
+            // Note: `per_pixel_*` equations now route through the 32x24
+            // per-vertex warp field in the per-frame compute pass (MilkDrop2 /
+            // projectM parity). The legacy `per_pixel_pipeline` fragment pass
+            // raced on `q_vars[0..40]` and discarded its output, so we do not
+            // schedule it.
+            let _ = mp.per_pixel_pipeline;
 
             let warp_node = RenderGraphNode {
                 name: "Warp Pass".to_string(),
@@ -2083,8 +2208,10 @@ impl VisualEffect for MilkDropEffect {
             };
 
             graph.add_node(warp_node);
-            graph.add_node(decay_node);
+            // MilkDrop2/projectM parity: custom warp shaders manage their own
+            // decay (`fDecay` / `decay` only applies to the default warp).
             if !self.has_custom_warp {
+                graph.add_node(decay_node);
                 graph.add_node(echo_node);
             }
             graph.add_node(geom_node);
@@ -2145,38 +2272,48 @@ impl VisualEffect for MilkDropEffect {
                     },
                 );
             }
-            if let Some(ref nt) = self.noise_textures {
-                Self::write_spectrum_noise_2d(queue, &nt.lq.0, 256, 256, &features.bins);
-                Self::write_spectrum_noise_2d(queue, &nt.mq.0, 256, 256, &features.bins);
-                Self::write_spectrum_noise_2d(queue, &nt.hq.0, 256, 256, &features.bins);
-                Self::write_spectrum_noise_volume_atlas(
+            if let Some(ref nt) = self.noise_textures
+                && !SHARED_NOISE_UPLOADED.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                Self::write_static_noise_2d(queue, &nt.lq.0, 256, 256, 0x4E4F_4953_455F_4C51);
+                Self::write_static_noise_2d(queue, &nt.mq.0, 256, 32, 0x4E4F_4953_455F_4D51);
+                Self::write_static_noise_2d(queue, &nt.hq.0, 256, 8, 0x4E4F_4953_455F_4851);
+                Self::write_static_noise_volume_atlas(
                     queue,
                     &nt.vol_hq.0,
                     32,
                     32,
-                    &features.bins,
+                    0x4E4F_4953_455F_564C,
+                );
+            }
+            if !SHARED_RAND_UPLOADED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                for (slot, entry) in self.rand_textures.iter().enumerate() {
+                    if let Some((tex, _)) = entry {
+                        Self::write_static_rand_texture(queue, tex, 64, slot as u64);
+                    }
+                }
+            }
+            if let Some((_, ref gm_buf)) = self.megabuf_buffers {
+                let regs = self.math_engine.reg_init_values();
+                queue.write_buffer(
+                    gm_buf,
+                    (l_viz::milkdrop_engine::nseel2::MEGABUF_SLOTS * 4) as u64,
+                    bytemuck::cast_slice(&regs),
                 );
             }
         }
-
-        self.noise_update_counter = self.noise_update_counter.wrapping_add(1);
-        if self.noise_update_counter.is_multiple_of(4)
-            && let Some(ref nt) = self.noise_textures
-        {
-            Self::write_spectrum_noise_2d(queue, &nt.lq.0, 256, 256, &features.bins);
-            Self::write_spectrum_noise_2d(queue, &nt.mq.0, 256, 256, &features.bins);
-            Self::write_spectrum_noise_2d(queue, &nt.hq.0, 256, 256, &features.bins);
-            Self::write_spectrum_noise_volume_atlas(queue, &nt.vol_hq.0, 32, 32, &features.bins);
-        }
+        let _ = self.noise_update_counter;
 
         if let Some(ref hue_buf) = self.hue_buffer {
             let tf = time;
-            let hue = [
-                (tf * 0.27 + 3.0).cos(),
-                (tf * 0.13 + 0.8).sin(),
-                (tf * 0.09 + 1.2).cos(),
-                0.2 + 0.8 * (tf * 0.5).sin(),
-            ];
+            // MilkDrop2 `hue_shader`: positive RGB channels normalized so the
+            // brightest component is always 1.0 (never negative, never dims
+            // `pow(hue_shader, N)` shaders to black).
+            let r = 0.6 + 0.4 * (tf * 0.27 + 3.0).sin();
+            let g = 0.6 + 0.4 * (tf * 0.13 + 0.8).sin();
+            let b = 0.6 + 0.4 * (tf * 0.09 + 1.2).sin();
+            let peak = r.max(g).max(b).max(1e-6);
+            let hue = [r / peak, g / peak, b / peak, 1.0];
             queue.write_buffer(hue_buf, 0, bytemuck::cast_slice(&hue));
         }
 
@@ -2258,10 +2395,10 @@ impl VisualEffect for MilkDropEffect {
                 .get_param_float("ib_b", crate::config::get_milkdrop_default("ib_b"))
                 as f32;
 
-            let ob_outer = 1.0;
-            let ob_inner = 1.0 - ob_size;
-            let ib_outer = 1.0 - ob_size;
-            let ib_inner = 1.0 - ob_size - ib_size;
+            let ob_outer = 1.0f32;
+            let ob_inner = (1.0 - ob_size.clamp(0.0, 1.0)).max(0.0);
+            let ib_outer = ob_inner;
+            let ib_inner = (ib_outer - ib_size.clamp(0.0, 1.0)).max(0.0);
 
             let mut border_data = [0.0f32; 288];
 
@@ -2376,6 +2513,13 @@ impl VisualEffect for MilkDropEffect {
             if let Some(ref b_buf) = self.border_vertex_buffer {
                 queue.write_buffer(b_buf, 0, bytemuck::cast_slice(&border_data));
             }
+            self.border_active = true;
+        } else if self.border_active {
+            if let Some(ref b_buf) = self.border_vertex_buffer {
+                let empty = [0.0f32; 288];
+                queue.write_buffer(b_buf, 0, bytemuck::cast_slice(&empty));
+            }
+            self.border_active = false;
         }
 
         let q_vals = self.math_engine.get_milkdrop_uniforms();
@@ -2412,7 +2556,10 @@ impl VisualEffect for MilkDropEffect {
             && self.geometry_structure_static
             && self.geometry_custom_covered;
         let mut flipped = false;
-        let mut plan: Vec<u32> = Vec::new();
+        // Entry-count header first — build_geometry_plan's convention. The
+        // kernel reads n_entries from plan[0]; without this, plan[0] += 1
+        // mutates the first entry's slot and every kernel read shifts.
+        let mut plan: Vec<u32> = vec![0];
         if flip_possible && self.projected_flip_vertex_count(resolution) <= 65536 {
             let mut cursor = 0u32;
             for sh in &self.baked_shapes {
@@ -2560,14 +2707,23 @@ impl VisualEffect for MilkDropEffect {
         // P1 GPU per-frame pass + P3 geometry pass: run after the CPU
         // engine's writes on the queue timeline, submitted in dependency
         // order (per-frame Q → geometry vertices) inside one encoder.
-        // Flag-gated; the CPU engine stays authoritative for the draw plan.
-        if let (Some(device), Some(bind_group)) =
-            (self.device.as_ref(), self.per_frame_bind_group.as_ref())
+        // Presets without per-frame equations still need the geometry pass
+        // dispatched (otherwise flip mode skips CPU and never runs GPU).
+        let has_per_frame_gpu =
+            self.per_frame_compute_pipeline.is_some() && self.per_frame_bind_group.is_some();
+        let has_geometry_gpu = self.geometry_pipeline.is_some()
+            && self.geometry_bind_group.is_some()
+            && self.geometry_buffers.is_some();
+        if let Some(device) = self.device.as_ref()
+            && (has_per_frame_gpu || has_geometry_gpu)
         {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some(&format!("{} GPU Compute", self.name)),
             });
-            if let Some(pipeline) = self.per_frame_compute_pipeline.as_ref() {
+            if let (Some(pipeline), Some(bind_group)) = (
+                self.per_frame_compute_pipeline.as_ref(),
+                self.per_frame_bind_group.as_ref(),
+            ) {
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some(&format!("{} Per-Frame Compute Pass", self.name)),
@@ -2959,18 +3115,25 @@ mod tests {
     }
 
     #[test]
-    fn test_blur_texture_sizes_halve_per_level() {
-        let (w, h) = (800u32, 600u32);
-        let expected = [(400, 300), (200, 150), (100, 75)];
-        for level in 0..3u32 {
-            let tw = (w >> (level + 1)).max(1);
-            let th = (h >> (level + 1)).max(1);
-            assert_eq!(
-                (tw, th),
-                expected[level as usize],
-                "blur level {level} size mismatch"
-            );
-        }
+    fn test_blur_texture_sizes_follow_projectm_ladder() {
+        // projectM AllocateTextures ladder: user levels ≈ 1/4, 1/8, 1/16
+        // of main with 16×4 block rounding (lifted from t-viz; keep in sync).
+        assert_eq!(
+            crate::renderer::texture::projectm_blur_sizes(800, 600),
+            [(192, 152), (96, 76), (48, 40)]
+        );
+        assert_eq!(
+            crate::renderer::texture::projectm_blur_sizes(1024, 768),
+            [(256, 192), (128, 96), (64, 48)]
+        );
+        assert_eq!(
+            crate::renderer::texture::projectm_blur_sizes(480, 320),
+            [(112, 80), (48, 40), (32, 20)]
+        );
+        assert_eq!(
+            crate::renderer::texture::projectm_blur_sizes(120, 80),
+            [(32, 20), (16, 16), (16, 16)]
+        );
     }
 
     #[test]
@@ -2994,28 +3157,29 @@ mod tests {
         }
     "#;
 
-    fn test_device() -> &'static (wgpu::Device, wgpu::Queue) {
-        static DEVICE: std::sync::OnceLock<(wgpu::Device, wgpu::Queue)> =
+    fn test_device() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
+        static DEVICE: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> =
             std::sync::OnceLock::new();
-        DEVICE.get_or_init(|| {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::all(),
-                flags: wgpu::InstanceFlags::default(),
-                memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-                backend_options: wgpu::BackendOptions::default(),
-                display: None,
-            });
-            let adapter = pollster::block_on(
-                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-            )
-            .expect("GPU adapter for bind-group cache tests");
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("device for bind-group cache tests")
-        })
+        DEVICE
+            .get_or_init(|| {
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::all(),
+                    flags: wgpu::InstanceFlags::default(),
+                    memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+                    backend_options: wgpu::BackendOptions::default(),
+                    display: None,
+                });
+                let adapter = pollster::block_on(
+                    instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+                )
+                .ok()?;
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+            })
+            .as_ref()
     }
 
-    fn device_effect() -> (MilkDropEffect, &'static wgpu::Device, &'static wgpu::Queue) {
-        let (device, queue) = test_device();
+    fn device_effect() -> Option<(MilkDropEffect, &'static wgpu::Device, &'static wgpu::Queue)> {
+        let (device, queue) = test_device()?;
         // A single process-global device mirrors production (one renderer
         // device), so the shared noise/rand statics behave identically and
         // no cross-instance resource handles can appear in parallel tests.
@@ -3051,7 +3215,7 @@ mod tests {
             enable_profiling: false,
         };
         effect.init(device, &config);
-        (effect, device, queue)
+        Some((effect, device, queue))
     }
 
     /// One texture per bind_textures slot, mirroring the stage's stable
@@ -3097,7 +3261,9 @@ mod tests {
 
     #[test]
     fn bind_group_cache_rebuilt_once_per_dirty_epoch() {
-        let (mut effect, device, _queue) = device_effect();
+        let Some((mut effect, device, _queue)) = device_effect() else {
+            return;
+        };
         let views = slot_views(device);
 
         // Frame 1: dirty from init() → full dual-phase rebuild.
@@ -3153,7 +3319,9 @@ mod tests {
 
     #[test]
     fn blur_bind_groups_cached_per_phase() {
-        let (mut effect, device, _queue) = device_effect();
+        let Some((mut effect, device, _queue)) = device_effect() else {
+            return;
+        };
         let views = slot_views(device);
 
         frame_bind(&mut effect, device, &views);
@@ -3173,7 +3341,9 @@ mod tests {
 
     #[test]
     fn geometry_vertex_buffer_matches_grid_capacity() {
-        let (effect, _device, _queue) = device_effect();
+        let Some((effect, _device, _queue)) = device_effect() else {
+            return;
+        };
         let buf = effect
             .geom_vertex_buffer
             .as_ref()

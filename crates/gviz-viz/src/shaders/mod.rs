@@ -92,6 +92,11 @@ pub struct ShaderSource {
     /// forcing CPU geometry evaluation even under the GPU flag.
     pub cached_geometry_wgsl: Option<String>,
     pub cached_geometry_state_slots: u32,
+    /// Initial contents of the geometry state buffer (binding 32) in buffer
+    /// order: engine `*_init` snapshots per the module's state layout, with
+    /// main-context-then-zero fallback. Empty when the module keeps no
+    /// persistent geometry state.
+    pub cached_geometry_state_init: Vec<f32>,
     pub cached_geometry_structure_static: bool,
     /// False when an enabled custom slot lacks a GPU program (CPU must draw it).
     pub cached_geometry_custom_covered: bool,

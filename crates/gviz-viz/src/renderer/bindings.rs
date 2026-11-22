@@ -18,6 +18,12 @@ pub const BINDING_SAMPLER: u32 = 24;
 pub const BINDING_MILKDROP_Q: u32 = 25;
 /// MilkDrop composite hue uniform buffer (optional, at binding 26).
 pub const BINDING_HUE: u32 = 26;
+/// Per-instance megabuf storage (MilkDrop, binding 27) — shared by the
+/// per-frame/geometry compute passes and (read-only) the per-pixel
+/// fragment pass.
+pub const BINDING_MEGABUF: u32 = 27;
+/// Global megabuf storage (MilkDrop, binding 28) — same sharing as 27.
+pub const BINDING_GMEGABUF: u32 = 28;
 /// Geometry consts storage buffer (MilkDrop, binding 31) — shared
 /// tail is the warp displacement field (binding 35 alias at byte 256).
 pub const BINDING_GEOM_CONSTS: u32 = 31;
