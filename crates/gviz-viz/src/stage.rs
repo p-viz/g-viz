@@ -241,7 +241,8 @@ impl TransitionState {
 
     /// Advance; returns true when the crossfade has finished.
     fn tick(&mut self, dt: f32) -> bool {
-        self.elapsed += dt;
+        // Clamp per-frame step so a brief hitch never skips the crossfade in one frame.
+        self.elapsed += dt.clamp(0.0, 0.05);
         self.elapsed >= self.duration
     }
 
@@ -563,7 +564,7 @@ impl VizStage {
 
     /// Run an owned-data read against the registry.
     fn registry_owned<T>(&self, f: impl FnOnce(&mut EffectRegistry) -> T) -> T {
-        let mut guard = self.registry.lock().expect("registry mutex poisoned");
+        let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let registry = guard.as_mut().expect("registry present");
         f(registry)
     }
@@ -648,6 +649,7 @@ impl VizStage {
                 self.pending_transition = None;
                 self.preset_state.cycle_preset_with_shuffle();
                 self.preset_state.last_preset_advance = Instant::now();
+                self.prefetch_neighbors();
             }
             return false;
         }
@@ -666,7 +668,7 @@ impl VizStage {
             pending.duration,
             pending.mode,
         );
-        let mut guard = self.registry.lock().expect("registry mutex poisoned");
+        let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(reg) = guard.as_mut() {
             if let Ok(e) = reg.get_or_compile_effect(pending.new_effect_index, &device, &config) {
                 t.new_is_multi_pass = e.is_multi_pass();
@@ -792,7 +794,7 @@ impl VizStage {
     fn set_preset_root(&mut self, dir: PathBuf) {
         let active_name = self.registry_owned(|reg| reg.active_name().to_string());
         self.preset_dir = dir.clone();
-        *self.registry.lock().expect("registry mutex poisoned") =
+        *self.registry.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Self::build_registry(&dir, self.dev_mode));
         self.sync_preset_totals();
 
@@ -948,6 +950,7 @@ impl VizStage {
 
         // Target cached or same index — start crossfade immediately.
         self.pending_transition = None;
+        self.preset_state.current_preset = idx;
         self.preset_state.last_preset_advance = Instant::now();
 
         let config = self.render_config();
@@ -964,7 +967,7 @@ impl VizStage {
             mode,
         );
         let device = Arc::clone(&self.device);
-        let mut guard = self.registry.lock().expect("registry mutex poisoned");
+        let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(reg) = guard.as_mut() {
             if let Ok(e) = reg.get_or_compile_effect(t.new_effect_index, &device, &config) {
                 t.new_is_multi_pass = e.is_multi_pass();
@@ -1140,6 +1143,7 @@ impl VizStage {
         }
         if tog_pshuf {
             self.preset_state.toggle_preset_shuffle();
+            self.prefetch_neighbors();
         }
         if cyc_prep {
             self.preset_state.cycle_preset_repeat();
@@ -1159,11 +1163,14 @@ impl VizStage {
         }
 
         if dir != 0 || set.is_some() {
-            let (len, current) = self.registry_owned(|reg| (reg.len(), reg.active_index()));
+            let len = self.registry_owned(|reg| reg.len());
+            let current = self.preset_state.current_preset;
             let target = if let Some(idx) = set {
                 idx.min(len.saturating_sub(1))
+            } else if dir > 0 {
+                self.peek_next_preset()
             } else {
-                (current as i32 + dir).rem_euclid(len.max(1) as i32) as usize
+                self.peek_prev_preset()
             };
             if target != current && len > 0 {
                 self.switch_preset_to(target, true);
@@ -1382,7 +1389,7 @@ impl Stage for VizStage {
             let ((attack, decay), is_milkdrop) = {
                 let config = self.render_config();
                 let device = Arc::clone(&self.device);
-                let mut guard = self.registry.lock().expect("registry mutex poisoned");
+                let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                 match guard
                     .as_mut()
                     .map(|reg| {
@@ -1484,7 +1491,7 @@ impl Stage for VizStage {
         let use_multi_pass = if let Some(t) = &self.transition {
             t.new_is_multi_pass
         } else {
-            let mut guard = self.registry.lock().expect("registry mutex poisoned");
+            let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             Self::resolve_effect(&mut guard, &device, &config)
                 .map(|effect| effect.is_multi_pass())
                 .unwrap_or(false)
@@ -1495,7 +1502,7 @@ impl Stage for VizStage {
 
         // ---- Audio texture uploads (bins choice per active preset family).
         let is_milkdrop = {
-            let mut guard = self.registry.lock().expect("registry mutex poisoned");
+            let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             Self::resolve_effect(&mut guard, &device, &config)
                 .map(|effect| effect.is_milkdrop())
                 .unwrap_or(false)
@@ -1536,7 +1543,7 @@ impl Stage for VizStage {
             let at_fft_view = &self.audio_texture_isf_fft.view;
             let at_wave_view = &self.audio_texture_isf_wave.view;
 
-            let mut guard = self.registry.lock().expect("registry mutex poisoned");
+            let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
 
             if let Some(mut t) = self.transition.take() {
                 let done = t.tick(self.last_delta);
