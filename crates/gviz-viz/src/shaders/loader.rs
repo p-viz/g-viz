@@ -587,6 +587,14 @@ pub fn resolve_geometry_state_init(
     init
 }
 
+/// CPU-only preparation pass for background prefetch: parses and transpiles
+/// `shader_source` into its cached WGSL fields without touching `wgpu::Device`.
+/// Keeping GPU pipeline creation strictly on the main render thread prevents
+/// cross-thread Mesa/Vulkan deadlocks during preset transitions.
+pub fn prepare_shader_source(shader_source: &mut ShaderSource) -> Result<(), String> {
+    build_dynamic_effect(shader_source).map(|_| ())
+}
+
 /// Load a shader as a DynamicEffect, handling all format variants.
 ///
 /// Returns `Ok(DynamicEffect)` if the shader compiled successfully,
@@ -596,6 +604,22 @@ pub fn load_shader_as_effect(
     shader_source: &mut ShaderSource,
     device: &wgpu::Device,
     config: &RenderConfig,
+) -> Result<crate::vis::dynamic_effect::DynamicEffect, String> {
+    let mut effect = build_dynamic_effect(shader_source)?;
+    let init_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        use crate::vis::effect_trait::VisualEffect;
+        effect.init(device, config);
+    }))
+    .is_ok();
+    if init_ok {
+        Ok(effect)
+    } else {
+        Err(format!("Failed to init effect '{}'", shader_source.name))
+    }
+}
+
+fn build_dynamic_effect(
+    shader_source: &mut ShaderSource,
 ) -> Result<crate::vis::dynamic_effect::DynamicEffect, String> {
     let mut math_engine = None;
     let mut warp_wgsl = None;
@@ -621,6 +645,7 @@ pub fn load_shader_as_effect(
             let preset = super::milkdrop::parse_milk_file(&shader_source.path)
                 .map_err(|e| format!("Failed to parse .milk file: {}", e))?;
             has_custom_warp = preset.warp_shader.is_some();
+            texpack_texture = super::milkdrop::detect_texpack_texture(&preset);
 
             let mut params = preset.params.clone();
             for (k, v) in &preset.q_vars {
@@ -835,16 +860,7 @@ pub fn load_shader_as_effect(
             e.set_texpack_texture_name(Some(name));
         }
     }
-    let init_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        use crate::vis::effect_trait::VisualEffect;
-        effect.init(device, config);
-    }))
-    .is_ok();
-    if init_ok {
-        Ok(effect)
-    } else {
-        Err(format!("Failed to init effect '{}'", shader_source.name))
-    }
+    Ok(effect)
 }
 
 /// Try to extract the `name` field from a ShaderToy JSON file.

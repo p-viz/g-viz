@@ -158,6 +158,13 @@ impl AudioAnalyzer {
         self.state.last_beat
     }
 
+    /// Re-enter fast MilkDrop long-average adaptation on track changes so a
+    /// quiet track following a loud track doesn't suppress `bass_rel`/`mid_rel`
+    /// for several seconds.
+    pub fn reset_milkdrop_averages(&mut self) {
+        self.state.milkdrop_frame_count = 0;
+    }
+
     /// Pull samples from `audio`, run the full pipeline, and produce this
     /// frame's features. Returns `None` when nothing new is available.
     pub fn analyze(&mut self, audio: &mut AudioEngine, dt: f32) -> Option<AudioFeatures> {

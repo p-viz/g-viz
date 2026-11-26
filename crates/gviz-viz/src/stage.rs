@@ -999,6 +999,7 @@ impl VizStage {
                     gviz_shell::logger::error(format!("Failed to start playback: {e}"));
                 } else {
                     gviz_shell::logger::info(format!("Loaded: {label} ({})", format.codec_name));
+                    self.analyzer.reset_milkdrop_averages();
                 }
                 if let Some(i) = self.playlist.playlist.iter().position(|p| p == path) {
                     self.playlist.current_track_index = i;

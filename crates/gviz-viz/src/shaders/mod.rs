@@ -45,7 +45,7 @@ pub use error_log::{
     log_shader_error_with, write_error_entry,
 };
 pub use hot_reload::{HotReloadHandler, watch_shader_directory};
-pub use loader::{load_shader_as_effect, read_shader_source};
+pub use loader::{load_shader_as_effect, prepare_shader_source, read_shader_source};
 pub use milkdrop::{
     MilkDropPreset, TEXPACK_NAMES, detect_texpack_texture, detect_texpack_texture_in_sources,
     is_milk_content, parse_milk_file,

@@ -23,6 +23,10 @@ use wgpu::util::DeviceExt;
 /// Sized to 65536 u32s (256 KB) to accommodate presets with large draw plans
 /// (e.g. shapes with up to 1024 instances, waves, motion vectors).
 const MAX_GEOM_PLAN_U32S: usize = 65536;
+/// Max vertices per frame in the shared geometry vertex buffer. Sized to
+/// 131,072 (4 MB) so high-instance MilkDrop presets (e.g. 1024×20×3 shapes)
+/// fit without truncation.
+const MAX_GEOM_VERTICES: usize = 131_072;
 
 /// GPU-side buffers for the P3 geometry compute pass.
 struct GeometryComputeBuffers {
@@ -139,6 +143,10 @@ pub struct MilkDropEffect {
     /// Blur1 bind groups indexed by the feedback swap state (its source
     /// ping-pongs between the graph's feedback textures).
     blur_bg_variants: [Option<wgpu::BindGroup>; 2],
+    /// Geometry textured-shape bind groups indexed by the feedback swap state
+    /// (samples MilkDrop's previous-frame internal feedback texture, never the
+    /// host stage's stale single-pass feedback target).
+    geom_tex_bg_variants: [Option<wgpu::BindGroup>; 2],
     /// Blur2/blur3 bind groups — their sources (blur1/blur2 textures) are
     /// phase-independent, so a single build serves every frame.
     blur_fixed_bgs: [Option<wgpu::BindGroup>; 2],
@@ -581,6 +589,7 @@ impl MilkDropEffect {
             bind_groups_dirty: true,
             node_bg_cache: Vec::new(),
             blur_bg_variants: [None, None],
+            geom_tex_bg_variants: [None, None],
             blur_fixed_bgs: [None, None],
             bg_cache_rebuilds: 0,
             geom_consts_buffer: None,
@@ -807,6 +816,14 @@ impl MilkDropEffect {
 
     pub fn blur_bg_variants(&self) -> &[Option<wgpu::BindGroup>; 2] {
         &self.blur_bg_variants
+    }
+
+    pub fn geom_tex_bg_variants(&self) -> &[Option<wgpu::BindGroup>; 2] {
+        &self.geom_tex_bg_variants
+    }
+
+    pub fn set_geom_tex_bg_variants(&mut self, variants: [Option<wgpu::BindGroup>; 2]) {
+        self.geom_tex_bg_variants = variants;
     }
 
     pub fn blur_fixed_bgs(&self) -> &[Option<wgpu::BindGroup>; 2] {
@@ -1256,7 +1273,7 @@ impl MilkDropEffect {
                     0.015019, 0.059912, 0.094907, 0.059912, 0.015019,
                     0.023792, 0.094907, 0.150342, 0.094907, 0.023792,
                     0.015019, 0.059912, 0.094907, 0.059912, 0.015019,
-                    0.003765, 0.015019, 0.023792, 0.015019, 0.015019
+                    0.003765, 0.015019, 0.023792, 0.015019, 0.003765
                 );
                 let tex_size = vec2<f32>(textureDimensions(blur_src, 0));
                 var color: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -1610,7 +1627,7 @@ impl VisualEffect for MilkDropEffect {
             // kernel overwrites exactly the planned ranges.
             let geom_vertex_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{} Geometry Vertex Buffer", self.name)),
-                size: 65536 * 8 * 4,
+                size: (MAX_GEOM_VERTICES * 8 * 4) as u64,
                 usage: wgpu::BufferUsages::VERTEX
                     | wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST,
@@ -1866,7 +1883,7 @@ impl VisualEffect for MilkDropEffect {
             self.geom_vertex_buffer =
                 Some(Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(&format!("{} Geometry Vertex Buffer", self.name)),
-                    size: 65536 * std::mem::size_of::<GeometryVertex>() as u64,
+                    size: (MAX_GEOM_VERTICES * std::mem::size_of::<GeometryVertex>()) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })));
@@ -2136,12 +2153,15 @@ impl VisualEffect for MilkDropEffect {
                 }),
             };
 
+            // MilkDrop2/projectM parity: Video Echo is a display-only composite
+            // blend on the final output target, NEVER written back into the
+            // feedback buffer (where `fVideoEchoAlpha = 1.0` would erase Warp).
             let echo_node = RenderGraphNode {
                 name: "Video Echo Pass".to_string(),
                 pipeline: Some(mp.video_echo_pipeline),
                 bind_group: None,
-                output: Some("feedback".to_string()),
-                inputs: vec![NodeInput::Feedback("feedback".to_string())],
+                output: None,
+                inputs: vec![NodeInput::Texture("feedback".to_string())],
                 load_op: PassLoadOp::Load,
                 draw_call: Box::new(MilkDropVideoEchoDraw),
             };
@@ -2212,11 +2232,13 @@ impl VisualEffect for MilkDropEffect {
             // decay (`fDecay` / `decay` only applies to the default warp).
             if !self.has_custom_warp {
                 graph.add_node(decay_node);
-                graph.add_node(echo_node);
             }
             graph.add_node(geom_node);
             graph.add_node(border_node);
             graph.add_node(comp_node);
+            if !self.has_custom_warp {
+                graph.add_node(echo_node);
+            }
 
             let _ = graph.compile(device, config);
         }
@@ -2560,7 +2582,8 @@ impl VisualEffect for MilkDropEffect {
         // kernel reads n_entries from plan[0]; without this, plan[0] += 1
         // mutates the first entry's slot and every kernel read shifts.
         let mut plan: Vec<u32> = vec![0];
-        if flip_possible && self.projected_flip_vertex_count(resolution) <= 65536 {
+        if flip_possible && self.projected_flip_vertex_count(resolution) <= MAX_GEOM_VERTICES as u64
+        {
             let mut cursor = 0u32;
             for sh in &self.baked_shapes {
                 let fill = sh.sides * 3;
@@ -2663,13 +2686,14 @@ impl VisualEffect for MilkDropEffect {
             engine_warp_field = self.math_engine.take_warp_field();
 
             if !geom_verts.is_empty() {
-                if geom_verts.len() > 65536 {
-                    geom_verts.truncate(65536);
+                if geom_verts.len() > MAX_GEOM_VERTICES {
+                    geom_verts.truncate(MAX_GEOM_VERTICES);
                     for draw in &mut self.geom_draw_calls {
-                        if draw.vertex_offset >= 65536 {
+                        if draw.vertex_offset >= MAX_GEOM_VERTICES as u32 {
                             draw.vertex_count = 0;
-                        } else if draw.vertex_offset + draw.vertex_count > 65536 {
-                            draw.vertex_count = 65536 - draw.vertex_offset;
+                        } else if draw.vertex_offset + draw.vertex_count > MAX_GEOM_VERTICES as u32
+                        {
+                            draw.vertex_count = MAX_GEOM_VERTICES as u32 - draw.vertex_offset;
                         }
                     }
                 }
@@ -2883,12 +2907,13 @@ impl VisualEffect for MilkDropEffect {
             .get("feedback")
             .unwrap_or(&false);
 
-        // Blur1: source is the feedback texture (correct view based on swap state)
+        // Blur1: source is the CURRENT frame's feedback texture (written by
+        // Warp + Geometry + Border: swapped → v1, !swapped → v0).
         if let (Some((_, blur1_view)), Some((v0, v1))) = (
             self.blur_textures[0].as_ref(),
             self.render_graph.feedback_texture_views.get("feedback"),
         ) {
-            let feedback_view = if swapped { v0 } else { v1 };
+            let feedback_view = if swapped { v1 } else { v0 };
             let blur1_bg = self.blur_bg_variants[swapped as usize]
                 .clone()
                 .unwrap_or_else(|| self.build_blur_bind_group(device, feedback_view));
@@ -3351,8 +3376,8 @@ mod tests {
         // GeometryVertex = pos(2) + color(4) + uv(2) = 8 floats.
         assert_eq!(
             buf.size(),
-            65536 * std::mem::size_of::<GeometryVertex>() as u64,
-            "geometry vertex buffer must hold the full 65536-vertex stream"
+            (MAX_GEOM_VERTICES * std::mem::size_of::<GeometryVertex>()) as u64,
+            "geometry vertex buffer must hold the full MAX_GEOM_VERTICES stream"
         );
         assert!(buf.usage().contains(wgpu::BufferUsages::VERTEX));
     }

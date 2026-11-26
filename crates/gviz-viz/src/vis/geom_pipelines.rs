@@ -52,7 +52,17 @@ impl GeometryPipelines {
             @vertex
             fn vs_main(in: VertexInput) -> VertexOutput {
                 var out: VertexOutput;
-                out.position = vec4<f32>(in.position, 0.0, 1.0);
+                // Nudge vertices lying exactly on the NDC ±1.0 clip edge inward
+                // by 0.0005 so Vulkan's diamond-exit line/point rasterizer hits
+                // the edge pixel center (fixes x=0 / y=0 edge-seeded waves).
+                var pos = in.position;
+                if (abs(abs(pos.x) - 1.0) < 0.0005) {
+                    pos.x = sign(pos.x) * 0.9995;
+                }
+                if (abs(abs(pos.y) - 1.0) < 0.0005) {
+                    pos.y = sign(pos.y) * 0.9995;
+                }
+                out.position = vec4<f32>(pos, 0.0, 1.0);
                 out.color = in.color;
                 out.uv = in.uv;
                 return out;

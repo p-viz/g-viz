@@ -844,7 +844,7 @@ pub fn recreate_milkdrop_bind_groups(
     effect: &mut MilkDropEffect,
     device: &wgpu::Device,
     audio_view: &wgpu::TextureView,
-    feedback_view: Option<&wgpu::TextureView>,
+    _feedback_view: Option<&wgpu::TextureView>,
 ) {
     let dummy_view = effect
         .dummy_texture()
@@ -870,32 +870,6 @@ pub fn recreate_milkdrop_bind_groups(
         .storage_buffer()
         .expect("storage_buffer set in init()");
     let md_buf = effect.milkdrop_uniform_buffer();
-
-    // Geometry pipelines' feedback-texture group (textured shape fills).
-    // Rebuilt every rebind: the stage alternates its feedback/intermediate
-    // targets post-render, so the passed view changes identity per frame
-    // (two tiny entries — not worth a variant cache keyed on a foreign
-    // ping-pong).
-    if let (Some(tex_bgl), Some(feedback_view)) = (effect.geom_tex_bgl(), feedback_view) {
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Geom Tex BG (rebind)"),
-            layout: tex_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(feedback_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 24,
-                    resource: wgpu::BindingResource::Sampler(main_sampler),
-                },
-            ],
-        });
-        *effect
-            .geom_tex_bind_group_handle()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(group);
-    }
 
     let noise_lq = effect.noise_textures().as_ref().map(|nt| &nt.lq.1);
     let noise_mq = effect.noise_textures().as_ref().map(|nt| &nt.mq.1);
@@ -927,6 +901,8 @@ pub fn recreate_milkdrop_bind_groups(
     let phases: std::collections::HashMap<String, bool> = rg.feedback_swapped.borrow().clone();
     let inverted: std::collections::HashMap<String, bool> =
         phases.iter().map(|(k, v)| (k.clone(), !v)).collect();
+    let geom_tex_ready = effect.geom_tex_bgl().is_none()
+        || effect.geom_tex_bg_variants().iter().all(|v| v.is_some());
 
     let cache_hit = !effect.bind_group_cache_dirty()
         && effect.node_bg_cache().len() == needs_bg.len()
@@ -939,7 +915,8 @@ pub fn recreate_milkdrop_bind_groups(
             .iter()
             .all(|c| c.variants.iter().all(|v| v.is_some()))
         && effect.blur_bg_variants().iter().all(|v| v.is_some())
-        && effect.blur_fixed_bgs().iter().all(|v| v.is_some());
+        && effect.blur_fixed_bgs().iter().all(|v| v.is_some())
+        && geom_tex_ready;
 
     if !cache_hit {
         let build_node_bg = |node: &RenderGraphNode,
@@ -1080,23 +1057,64 @@ pub fn recreate_milkdrop_bind_groups(
             });
         }
 
-        // Blur chain: blur1's source ping-pongs between the graph's feedback
-        // textures with the phase (swapped → views.0); blur2/blur3 sample
-        // fixed blur-chain textures.
+        // Blur chain: blur1 runs right before Composite Pass and blurs the
+        // CURRENT frame written by Warp + Geometry + Border (swapped → v1,
+        // !swapped → v0); blur2/blur3 sample fixed blur-chain textures.
         let mut blur_variants: [Option<wgpu::BindGroup>; 2] = [None, None];
         if let Some((v0, v1)) = rg.feedback_texture_views.get("feedback") {
-            blur_variants[true as usize] = Some(effect.build_blur_bind_group(device, v0));
-            blur_variants[false as usize] = Some(effect.build_blur_bind_group(device, v1));
+            blur_variants[true as usize] = Some(effect.build_blur_bind_group(device, v1));
+            blur_variants[false as usize] = Some(effect.build_blur_bind_group(device, v0));
         }
         let blur_fixed: [Option<wgpu::BindGroup>; 2] = [
             blur_views[0].map(|v| effect.build_blur_bind_group(device, v)),
             blur_views[1].map(|v| effect.build_blur_bind_group(device, v)),
         ];
 
+        // Textured custom shapes (Geometry Pass) sample MilkDrop's own
+        // PREVIOUS-frame internal feedback texture (`swapped ? v0 : v1`),
+        // matching MilkDrop2 and avoiding any read/write hazard with the
+        // current write target (`swapped ? v1 : v0`) or bleed from the host
+        // stage's stale single-pass feedback target (e.g. Equaliser Bars).
+        let mut geom_tex_variants: [Option<wgpu::BindGroup>; 2] = [None, None];
+        if let (Some(tex_bgl), Some((v0, v1))) = (
+            effect.geom_tex_bgl(),
+            rg.feedback_texture_views.get("feedback"),
+        ) {
+            let build_geom_tex = |view: &wgpu::TextureView| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Geom Tex BG (MilkDrop feedback)"),
+                    layout: tex_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 24,
+                            resource: wgpu::BindingResource::Sampler(main_sampler),
+                        },
+                    ],
+                })
+            };
+            geom_tex_variants[true as usize] = Some(build_geom_tex(v0));
+            geom_tex_variants[false as usize] = Some(build_geom_tex(v1));
+        }
+
         effect.set_node_bg_cache(cache);
         effect.set_blur_bg_cache(blur_variants, blur_fixed);
+        effect.set_geom_tex_bg_variants(geom_tex_variants);
         effect.record_bg_cache_rebuild();
         effect.set_bind_group_cache_dirty(false);
+    }
+
+    // Select the current-phase textured-shape bind group (Arc clone — zero GPU
+    // allocation per frame).
+    let fb_swapped = *phases.get("feedback").unwrap_or(&false) as usize;
+    if let Some(geom_bg) = effect.geom_tex_bg_variants()[fb_swapped].clone() {
+        *effect
+            .geom_tex_bind_group_handle()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(geom_bg);
     }
 
     // Assign the current-phase variant to each bind-group-needing node
