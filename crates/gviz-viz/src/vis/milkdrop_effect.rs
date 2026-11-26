@@ -15,7 +15,6 @@ use crate::vis::dynamic_effect::{
 use crate::vis::{GeometryPipelines, MilkDropPipelines, bind_group};
 use bytemuck::Zeroable;
 use bytemuck::cast_slice;
-use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
@@ -23,6 +22,10 @@ use wgpu::util::DeviceExt;
 /// Sized to 65536 u32s (256 KB) to accommodate presets with large draw plans
 /// (e.g. shapes with up to 1024 instances, waves, motion vectors).
 const MAX_GEOM_PLAN_U32S: usize = 65536;
+/// Max vertices per frame in the shared geometry vertex buffer. Sized to
+/// 131,072 (4 MB) so high-instance MilkDrop presets (e.g. 1024×20×3 shapes)
+/// fit without truncation.
+const MAX_GEOM_VERTICES: usize = 131_072;
 
 /// GPU-side buffers for the P3 geometry compute pass.
 struct GeometryComputeBuffers {
@@ -46,13 +49,11 @@ struct BakedShapeDraw {
     thick: bool,
 }
 
-static SHARED_NOISE_TEXTURES: Mutex<Option<NoiseTextures>> = Mutex::new(None);
-static SHARED_NOISE_UPLOADED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static SHARED_RAND_TEXTURES: Mutex<Option<Vec<(wgpu::Texture, wgpu::TextureView)>>> =
-    Mutex::new(None);
-static SHARED_RAND_UPLOADED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+type SharedNoiseCache = (wgpu::Device, NoiseTextures, bool);
+type SharedRandCache = (wgpu::Device, Vec<(wgpu::Texture, wgpu::TextureView)>, bool);
+
+static SHARED_NOISE_TEXTURES: Mutex<Option<SharedNoiseCache>> = Mutex::new(None);
+static SHARED_RAND_TEXTURES: Mutex<Option<SharedRandCache>> = Mutex::new(None);
 
 /// Baked custom-wave draw structure (flip mode).
 #[derive(Clone, Copy)]
@@ -111,7 +112,6 @@ pub struct MilkDropEffect {
     composite_bind_group: Option<wgpu::BindGroup>,
     warp_wgsl_source: Option<String>,
     composite_wgsl_source: Option<String>,
-    per_pixel_wgsl_source: Option<String>,
     milkdrop_decay_factor: Arc<std::sync::atomic::AtomicU32>,
     milkdrop_geom_draw_calls: Arc<Mutex<Vec<DynamicDrawCall>>>,
     milkdrop_warp_vertex_count: Arc<std::sync::atomic::AtomicU32>,
@@ -139,6 +139,10 @@ pub struct MilkDropEffect {
     /// Blur1 bind groups indexed by the feedback swap state (its source
     /// ping-pongs between the graph's feedback textures).
     blur_bg_variants: [Option<wgpu::BindGroup>; 2],
+    /// Geometry textured-shape bind groups indexed by the feedback swap state
+    /// (samples MilkDrop's previous-frame internal feedback texture, never the
+    /// host stage's stale single-pass feedback target).
+    geom_tex_bg_variants: [Option<wgpu::BindGroup>; 2],
     /// Blur2/blur3 bind groups — their sources (blur1/blur2 textures) are
     /// phase-independent, so a single build serves every frame.
     blur_fixed_bgs: [Option<wgpu::BindGroup>; 2],
@@ -530,7 +534,7 @@ impl MilkDropEffect {
         math_engine: MathEngine,
         warp_wgsl_source: Option<String>,
         composite_wgsl_source: Option<String>,
-        per_pixel_wgsl_source: Option<String>,
+        _per_pixel_wgsl_source: Option<String>,
         has_custom_warp: bool,
     ) -> Self {
         Self {
@@ -560,7 +564,6 @@ impl MilkDropEffect {
             composite_bind_group: None,
             warp_wgsl_source,
             composite_wgsl_source,
-            per_pixel_wgsl_source,
             milkdrop_decay_factor: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
             milkdrop_geom_draw_calls: Arc::new(Mutex::new(Vec::new())),
             milkdrop_warp_vertex_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -581,6 +584,7 @@ impl MilkDropEffect {
             bind_groups_dirty: true,
             node_bg_cache: Vec::new(),
             blur_bg_variants: [None, None],
+            geom_tex_bg_variants: [None, None],
             blur_fixed_bgs: [None, None],
             bg_cache_rebuilds: 0,
             geom_consts_buffer: None,
@@ -807,6 +811,14 @@ impl MilkDropEffect {
 
     pub fn blur_bg_variants(&self) -> &[Option<wgpu::BindGroup>; 2] {
         &self.blur_bg_variants
+    }
+
+    pub fn geom_tex_bg_variants(&self) -> &[Option<wgpu::BindGroup>; 2] {
+        &self.geom_tex_bg_variants
+    }
+
+    pub fn set_geom_tex_bg_variants(&mut self, variants: [Option<wgpu::BindGroup>; 2]) {
+        self.geom_tex_bg_variants = variants;
     }
 
     pub fn blur_fixed_bgs(&self) -> &[Option<wgpu::BindGroup>; 2] {
@@ -1221,95 +1233,19 @@ impl MilkDropEffect {
             *slot = Some((tex, view));
         }
 
-        let vs_src = r#"
-            struct VertexOutput {
-                @builtin(position) position: vec4<f32>,
-                @location(0) uv: vec2<f32>,
-            };
-            @vertex
-            fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOutput {
-                let x = f32(i32(idx) & 1) * 4.0 - 1.0;
-                let y = f32(i32(idx) & 2) * 2.0 - 1.0;
-                let uv = vec2<f32>(x * 0.5 + 0.5, -y * 0.5 + 0.5);
-                return VertexOutput(vec4<f32>(x, y, 0.0, 1.0), uv);
-            }
-        "#;
-        let vs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Blur VS"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(vs_src)),
-        });
-        let fs_src = r#"
-            @group(0) @binding(3) var blur_src: texture_2d<f32>;
-            @group(0) @binding(24) var blur_smp: sampler;
-
-            @fragment
-            fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-                var offsets: array<vec2<f32>, 25> = array<vec2<f32>, 25>(
-                    vec2<f32>(-2.0, -2.0), vec2<f32>(-1.0, -2.0), vec2<f32>(0.0, -2.0), vec2<f32>(1.0, -2.0), vec2<f32>(2.0, -2.0),
-                    vec2<f32>(-2.0, -1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(2.0, -1.0),
-                    vec2<f32>(-2.0,  0.0), vec2<f32>(-1.0,  0.0), vec2<f32>(0.0,  0.0), vec2<f32>(1.0,  0.0), vec2<f32>(2.0,  0.0),
-                    vec2<f32>(-2.0,  1.0), vec2<f32>(-1.0,  1.0), vec2<f32>(0.0,  1.0), vec2<f32>(1.0,  1.0), vec2<f32>(2.0,  1.0),
-                    vec2<f32>(-2.0,  2.0), vec2<f32>(-1.0,  2.0), vec2<f32>(0.0,  2.0), vec2<f32>(1.0,  2.0), vec2<f32>(2.0,  2.0)
-                );
-                var weights: array<f32, 25> = array<f32, 25>(
-                    0.003765, 0.015019, 0.023792, 0.015019, 0.003765,
-                    0.015019, 0.059912, 0.094907, 0.059912, 0.015019,
-                    0.023792, 0.094907, 0.150342, 0.094907, 0.023792,
-                    0.015019, 0.059912, 0.094907, 0.059912, 0.015019,
-                    0.003765, 0.015019, 0.023792, 0.015019, 0.015019
-                );
-                let tex_size = vec2<f32>(textureDimensions(blur_src, 0));
-                var color: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-                for (var i: u32 = 0u; i < 25u; i = i + 1u) {
-                    let offset = offsets[i] / tex_size;
-                    color = color + textureSampleLevel(blur_src, blur_smp, uv + offset, 0.0) * weights[i];
-                }
-                return color;
-            }
-        "#;
-        let fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Blur FS"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(fs_src.to_string())),
-        });
-        self.blur_pipeline = Some(
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Blur Pipeline"),
-                layout: Some(pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &vs,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &fs,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: config.texture_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            }),
-        );
+        self.blur_pipeline = Some(MilkDropPipelines::shared_blur_pipeline(
+            device,
+            config.texture_format,
+            pipeline_layout,
+        ));
     }
 
     fn init_rand_textures(&mut self, device: &wgpu::Device) {
         let mut guard = SHARED_RAND_TEXTURES
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
+        let needs_create = !matches!(guard.as_ref(), Some((dev, _, _)) if dev == device);
+        if needs_create {
             let mut textures = Vec::with_capacity(16);
             for n in 0..16 {
                 let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -1329,9 +1265,9 @@ impl MilkDropEffect {
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                 textures.push((tex, view));
             }
-            *guard = Some(textures);
+            *guard = Some((device.clone(), textures, false));
         }
-        if let Some(ref shared) = *guard {
+        if let Some((_, ref shared, _)) = *guard {
             self.rand_textures = shared
                 .iter()
                 .map(|(t, v)| Some((t.clone(), v.clone())))
@@ -1351,12 +1287,7 @@ impl VisualEffect for MilkDropEffect {
 
     fn init(&mut self, device: &wgpu::Device, config: &RenderConfig) {
         self.device = Some(device.clone());
-        let layout_entries =
-            crate::vis::dynamic_effect::create_base_layout_entries(true, false, true);
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(&format!("{} BGL", self.name)),
-            entries: &layout_entries,
-        });
+        let (bgl, pipeline_layout) = MilkDropPipelines::shared_layout(device);
         self.bind_group_layout = Some(bgl);
 
         self.uniform_buffer = Some(
@@ -1610,7 +1541,7 @@ impl VisualEffect for MilkDropEffect {
             // kernel overwrites exactly the planned ranges.
             let geom_vertex_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{} Geometry Vertex Buffer", self.name)),
-                size: 65536 * 8 * 4,
+                size: (MAX_GEOM_VERTICES * 8 * 4) as u64,
                 usage: wgpu::BufferUsages::VERTEX
                     | wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST,
@@ -1643,10 +1574,12 @@ impl VisualEffect for MilkDropEffect {
                     mapped_at_creation: false,
                 })
             };
-            // wave_data layout (f32 x 2048): [bins_l][bins_r][wave_l][wave_r]
+            // wave_data layout (f32 x 12288 = 48 KB):
+            //   [0..2048):     host-uploaded audio ([bins_l][bins_r][wave_l][wave_r])
+            //   [2048..10752): compute scratch space for wave/builtin-wave arrays
             let wave_data_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{} Wave Data", self.name)),
-                size: 2048 * 4,
+                size: 12288 * 4,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1866,15 +1799,16 @@ impl VisualEffect for MilkDropEffect {
             self.geom_vertex_buffer =
                 Some(Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(&format!("{} Geometry Vertex Buffer", self.name)),
-                    size: 65536 * std::mem::size_of::<GeometryVertex>() as u64,
+                    size: (MAX_GEOM_VERTICES * std::mem::size_of::<GeometryVertex>()) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })));
         }
 
-        let (geom_pipes, geom_tex_bgl) = GeometryPipelines::new(device, config.texture_format);
+        let (geom_pipes, geom_tex_bgl) =
+            GeometryPipelines::get_or_create(device, config.texture_format);
         self.geom_tex_bgl = Some(geom_tex_bgl);
-        self.geom_pipelines = Some(Arc::new(geom_pipes));
+        self.geom_pipelines = Some(geom_pipes);
 
         let dummy_border = vec![0.0f32; 288];
         self.border_vertex_buffer = Some(Arc::new(device.create_buffer_init(
@@ -1888,7 +1822,8 @@ impl VisualEffect for MilkDropEffect {
         let mut noise_guard = SHARED_NOISE_TEXTURES
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if noise_guard.is_none() {
+        let needs_noise = !matches!(noise_guard.as_ref(), Some((dev, _, _)) if dev == device);
+        if needs_noise {
             let lq_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Noise LQ Texture"),
                 size: wgpu::Extent3d {
@@ -1949,14 +1884,18 @@ impl VisualEffect for MilkDropEffect {
             let mq_view = mq_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let hq_view = hq_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let vol_view = vol_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            *noise_guard = Some(NoiseTextures {
-                lq: (lq_tex, lq_view),
-                mq: (mq_tex, mq_view),
-                hq: (hq_tex, hq_view),
-                vol_hq: (vol_tex, vol_view),
-            });
+            *noise_guard = Some((
+                device.clone(),
+                NoiseTextures {
+                    lq: (lq_tex, lq_view),
+                    mq: (mq_tex, mq_view),
+                    hq: (hq_tex, hq_view),
+                    vol_hq: (vol_tex, vol_view),
+                },
+                false,
+            ));
         }
-        self.noise_textures = noise_guard.as_ref().cloned();
+        self.noise_textures = noise_guard.as_ref().map(|(_, nt, _)| nt.clone());
 
         self.dummy_texture = Some(crate::vis::bind_group::create_dummy_ichannel_texture(
             device,
@@ -2066,16 +2005,6 @@ impl VisualEffect for MilkDropEffect {
         self.warp_bind_group = Some(warp_bg);
         self.composite_bind_group = Some(comp_bg);
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(&format!("{} Pipeline Layout", self.name)),
-            bind_group_layouts: &[Some(
-                self.bind_group_layout
-                    .as_ref()
-                    .expect("bind_group_layout set in init()"),
-            )],
-            immediate_size: 0,
-        });
-
         self.milkdrop_pipelines = Some(MilkDropPipelines::new(
             device,
             config.texture_format,
@@ -2086,7 +2015,9 @@ impl VisualEffect for MilkDropEffect {
             self.composite_wgsl_source
                 .as_ref()
                 .expect("composite_wgsl_source set in init()"),
-            self.per_pixel_wgsl_source.as_deref(),
+            // `per_pixel_*` equations now route through the per-frame compute
+            // warp field; skip compiling the unused legacy fragment pipeline.
+            None,
         ));
 
         self.generate_composite_grid_mesh(device, config);
@@ -2136,12 +2067,15 @@ impl VisualEffect for MilkDropEffect {
                 }),
             };
 
+            // MilkDrop2/projectM parity: Video Echo is a display-only composite
+            // blend on the final output target, NEVER written back into the
+            // feedback buffer (where `fVideoEchoAlpha = 1.0` would erase Warp).
             let echo_node = RenderGraphNode {
                 name: "Video Echo Pass".to_string(),
                 pipeline: Some(mp.video_echo_pipeline),
                 bind_group: None,
-                output: Some("feedback".to_string()),
-                inputs: vec![NodeInput::Feedback("feedback".to_string())],
+                output: None,
+                inputs: vec![NodeInput::Texture("feedback".to_string())],
                 load_op: PassLoadOp::Load,
                 draw_call: Box::new(MilkDropVideoEchoDraw),
             };
@@ -2212,11 +2146,13 @@ impl VisualEffect for MilkDropEffect {
             // decay (`fDecay` / `decay` only applies to the default warp).
             if !self.has_custom_warp {
                 graph.add_node(decay_node);
-                graph.add_node(echo_node);
             }
             graph.add_node(geom_node);
             graph.add_node(border_node);
             graph.add_node(comp_node);
+            if !self.has_custom_warp {
+                graph.add_node(echo_node);
+            }
 
             let _ = graph.compile(device, config);
         }
@@ -2272,9 +2208,19 @@ impl VisualEffect for MilkDropEffect {
                     },
                 );
             }
-            if let Some(ref nt) = self.noise_textures
-                && !SHARED_NOISE_UPLOADED.swap(true, std::sync::atomic::Ordering::AcqRel)
-            {
+            let should_upload_noise = {
+                let mut guard = SHARED_NOISE_TEXTURES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match guard.as_mut() {
+                    Some((_, _, uploaded)) if !*uploaded => {
+                        *uploaded = true;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if should_upload_noise && let Some(ref nt) = self.noise_textures {
                 Self::write_static_noise_2d(queue, &nt.lq.0, 256, 256, 0x4E4F_4953_455F_4C51);
                 Self::write_static_noise_2d(queue, &nt.mq.0, 256, 32, 0x4E4F_4953_455F_4D51);
                 Self::write_static_noise_2d(queue, &nt.hq.0, 256, 8, 0x4E4F_4953_455F_4851);
@@ -2286,7 +2232,19 @@ impl VisualEffect for MilkDropEffect {
                     0x4E4F_4953_455F_564C,
                 );
             }
-            if !SHARED_RAND_UPLOADED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let should_upload_rand = {
+                let mut guard = SHARED_RAND_TEXTURES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match guard.as_mut() {
+                    Some((_, _, uploaded)) if !*uploaded => {
+                        *uploaded = true;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if should_upload_rand {
                 for (slot, entry) in self.rand_textures.iter().enumerate() {
                     if let Some((tex, _)) = entry {
                         Self::write_static_rand_texture(queue, tex, 64, slot as u64);
@@ -2560,7 +2518,8 @@ impl VisualEffect for MilkDropEffect {
         // kernel reads n_entries from plan[0]; without this, plan[0] += 1
         // mutates the first entry's slot and every kernel read shifts.
         let mut plan: Vec<u32> = vec![0];
-        if flip_possible && self.projected_flip_vertex_count(resolution) <= 65536 {
+        if flip_possible && self.projected_flip_vertex_count(resolution) <= MAX_GEOM_VERTICES as u64
+        {
             let mut cursor = 0u32;
             for sh in &self.baked_shapes {
                 let fill = sh.sides * 3;
@@ -2663,13 +2622,14 @@ impl VisualEffect for MilkDropEffect {
             engine_warp_field = self.math_engine.take_warp_field();
 
             if !geom_verts.is_empty() {
-                if geom_verts.len() > 65536 {
-                    geom_verts.truncate(65536);
+                if geom_verts.len() > MAX_GEOM_VERTICES {
+                    geom_verts.truncate(MAX_GEOM_VERTICES);
                     for draw in &mut self.geom_draw_calls {
-                        if draw.vertex_offset >= 65536 {
+                        if draw.vertex_offset >= MAX_GEOM_VERTICES as u32 {
                             draw.vertex_count = 0;
-                        } else if draw.vertex_offset + draw.vertex_count > 65536 {
-                            draw.vertex_count = 65536 - draw.vertex_offset;
+                        } else if draw.vertex_offset + draw.vertex_count > MAX_GEOM_VERTICES as u32
+                        {
+                            draw.vertex_count = MAX_GEOM_VERTICES as u32 - draw.vertex_offset;
                         }
                     }
                 }
@@ -2883,12 +2843,13 @@ impl VisualEffect for MilkDropEffect {
             .get("feedback")
             .unwrap_or(&false);
 
-        // Blur1: source is the feedback texture (correct view based on swap state)
+        // Blur1: source is the CURRENT frame's feedback texture (written by
+        // Warp + Geometry + Border: swapped → v1, !swapped → v0).
         if let (Some((_, blur1_view)), Some((v0, v1))) = (
             self.blur_textures[0].as_ref(),
             self.render_graph.feedback_texture_views.get("feedback"),
         ) {
-            let feedback_view = if swapped { v0 } else { v1 };
+            let feedback_view = if swapped { v1 } else { v0 };
             let blur1_bg = self.blur_bg_variants[swapped as usize]
                 .clone()
                 .unwrap_or_else(|| self.build_blur_bind_group(device, feedback_view));
@@ -3351,8 +3312,8 @@ mod tests {
         // GeometryVertex = pos(2) + color(4) + uv(2) = 8 floats.
         assert_eq!(
             buf.size(),
-            65536 * std::mem::size_of::<GeometryVertex>() as u64,
-            "geometry vertex buffer must hold the full 65536-vertex stream"
+            (MAX_GEOM_VERTICES * std::mem::size_of::<GeometryVertex>()) as u64,
+            "geometry vertex buffer must hold the full MAX_GEOM_VERTICES stream"
         );
         assert!(buf.usage().contains(wgpu::BufferUsages::VERTEX));
     }

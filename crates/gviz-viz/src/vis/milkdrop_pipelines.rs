@@ -1,6 +1,30 @@
 use crate::shaders::WarpVertex;
 use std::borrow::Cow;
+use std::sync::Mutex;
 use wgpu;
+
+type SharedLayoutCache = (wgpu::Device, wgpu::BindGroupLayout, wgpu::PipelineLayout);
+
+static SHARED_MILKDROP_LAYOUT: Mutex<Option<SharedLayoutCache>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct StaticMilkDropPipelines {
+    decay_pipeline: wgpu::RenderPipeline,
+    border_pipeline: wgpu::RenderPipeline,
+    video_echo_pipeline: wgpu::RenderPipeline,
+    blur_pipeline: wgpu::RenderPipeline,
+    warp_vs: wgpu::ShaderModule,
+    comp_vs: wgpu::ShaderModule,
+}
+
+type SharedStaticCache = (
+    wgpu::Device,
+    wgpu::TextureFormat,
+    wgpu::PipelineLayout,
+    StaticMilkDropPipelines,
+);
+
+static SHARED_STATIC_PIPELINES: Mutex<Option<SharedStaticCache>> = Mutex::new(None);
 
 /// MilkDrop multi-pass rendering pipelines.
 ///
@@ -27,32 +51,58 @@ pub struct MilkDropPipelines {
 }
 
 impl MilkDropPipelines {
-    /// Creates all multi-pass render pipelines.
-    ///
-    /// - Decay pipeline: fullscreen triangle with (Zero, Constant) blending,
-    ///   uses its own pipeline layout with no bind groups.
-    /// - Warp pipeline: renders warped mesh grid using WarpVertex layout,
-    ///   uses the shared `pipeline_layout`.
-    /// - Composite pipeline: fullscreen triangle (no input vertices),
-    ///   uses the shared `pipeline_layout`.
-    /// - Per-pixel pipeline (optional): fullscreen triangle, writes to
-    ///   q_vars storage buffer. Output color is discarded.
-    ///
-    /// # Parameters
-    /// - `warp_wgsl_source`: The dynamically compiled warp fragment shader WGSL.
-    /// - `composite_wgsl_source`: The dynamically compiled composite fragment shader WGSL.
-    /// - `per_pixel_wgsl_source`: Optional per-pixel fragment shader WGSL.
-    ///   When None, the per-pixel pass is skipped entirely (presets that
-    ///   don't declare per_pixel_* equations take this branch).
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    /// Returns the shared MilkDrop bind group layout and pipeline layout for `device`.
+    /// Every MilkDrop preset uses the identical binding layout, so creating it once per
+    /// device allows `video_echo_pipeline` and `blur_pipeline` to be shared across presets.
+    pub fn shared_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+        let mut guard = SHARED_MILKDROP_LAYOUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_dev, bgl, pl)) = guard.as_ref()
+            && cached_dev == device
+        {
+            return (bgl.clone(), pl.clone());
+        }
+        let layout_entries =
+            crate::vis::dynamic_effect::create_base_layout_entries(true, false, true);
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("MilkDrop Shared BGL"),
+            entries: &layout_entries,
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("MilkDrop Shared Pipeline Layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        *guard = Some((device.clone(), bgl.clone(), pl.clone()));
+        (bgl, pl)
+    }
+
+    /// Returns the cached MilkDrop Gaussian blur render pipeline for `(device, texture_format, pipeline_layout)`.
+    pub fn shared_blur_pipeline(
         device: &wgpu::Device,
         texture_format: wgpu::TextureFormat,
         pipeline_layout: &wgpu::PipelineLayout,
-        warp_wgsl_source: &str,
-        composite_wgsl_source: &str,
-        per_pixel_wgsl_source: Option<&str>,
-    ) -> Self {
+    ) -> wgpu::RenderPipeline {
+        Self::get_or_create_static(device, texture_format, pipeline_layout).blur_pipeline
+    }
+
+    fn get_or_create_static(
+        device: &wgpu::Device,
+        texture_format: wgpu::TextureFormat,
+        pipeline_layout: &wgpu::PipelineLayout,
+    ) -> StaticMilkDropPipelines {
+        let mut guard = SHARED_STATIC_PIPELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_dev, cached_fmt, cached_pl, statics)) = guard.as_ref()
+            && cached_dev == device
+            && *cached_fmt == texture_format
+            && cached_pl == pipeline_layout
+        {
+            return statics.clone();
+        }
+
         // ── Decay pass pipeline ──────────────────────────────────────────
         let decay_vs_src = r#"
             struct VertexOutput {
@@ -128,7 +178,7 @@ impl MilkDropPipelines {
             cache: None,
         });
 
-        // ── Warp pass pipeline ──────────────────────────────────────────
+        // ── Static Warp & Composite vertex shaders ───────────────────────
         let warp_vs_src = r#"
             struct VertexInput {
                 @location(0) position: vec2<f32>,
@@ -152,80 +202,7 @@ impl MilkDropPipelines {
             label: Some("Warp VS"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(warp_vs_src)),
         });
-        let warp_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Warp FS"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(warp_wgsl_source.to_string())),
-        });
 
-        let vertex_buffers = vec![Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<WarpVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-            ],
-        })];
-
-        let warp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Warp Pipeline"),
-            layout: Some(pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &warp_vs,
-                entry_point: Some("vs_main"),
-                buffers: &vertex_buffers,
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &warp_fs,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: texture_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // ── Composite pass pipeline ─────────────────────────────────────
-        // Fullscreen triangle vertex shader for passes without vertex buffers
-        // (warp and per-pixel use builtin vertex_index to generate coords).
-        let fullscreen_vs_src = r#"
-            struct VertexOutput {
-                @builtin(position) position: vec4<f32>,
-                @location(0) uv: vec2<f32>,
-                @location(1) uv_orig: vec2<f32>,
-            };
-            @vertex
-            fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOutput {
-                let x = f32(i32(idx) & 1) * 4.0 - 1.0;
-                let y = f32(i32(idx) & 2) * 2.0 - 1.0;
-                let uv = vec2<f32>(x * 0.5 + 0.5, -y * 0.5 + 0.5);
-                return VertexOutput(
-                    vec4<f32>(x, y, 0.0, 1.0),
-                    uv,
-                    uv,
-                );
-            }
-        "#;
         // Grid-based vertex shader for composite pass with rad/ang attributes.
         // Hue is read from a uniform buffer (binding 26) instead of vertex
         // attributes to reduce per-frame GPU upload from ~30KB to 16 bytes.
@@ -259,117 +236,8 @@ impl MilkDropPipelines {
             label: Some("Composite VS"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(comp_vs_src)),
         });
-        let comp_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Composite FS"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(composite_wgsl_source.to_string())),
-        });
-
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Composite Pipeline"),
-            layout: Some(pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &comp_vs,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 24, // pos(8) + uv(8) + rad_ang(8)
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 16,
-                            shader_location: 2,
-                        },
-                    ],
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &comp_fs,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: texture_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // ── Per-pixel pass pipeline (D-02, optional) ───────────────────
-        // Fullscreen triangle, no input vertices. Writes to q_vars storage
-        // buffer (binding 25). The output color is discarded — this pass
-        // exists purely to run the per_pixel_main() user code once per
-        // pixel so it can compute per-pixel system vars (dx, dy, cx, cy,
-        // sx, sy, warp, zoom, rot) for the GPU warp pass to read.
-        let per_pixel_pipeline = per_pixel_wgsl_source.map(|wgsl_src| {
-            let pp_vs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Per-Pixel VS"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(fullscreen_vs_src)),
-            });
-            let pp_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Per-Pixel FS"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(wgsl_src.to_string())),
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Per-Pixel Pipeline"),
-                layout: Some(pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &pp_vs,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pp_fs,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: texture_format,
-                        // REPLACE blend: per_pixel output is discarded anyway,
-                        // and the next pass (warp) overwrites the feedback
-                        // texture with its own output. We just need the
-                        // fragment shader to actually execute per pixel.
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        });
 
         // ── Border pipeline ──────────────────────────────────────────────
-        // Simple flat-color pipeline with alpha blending. Vertex has position
-        // (vec2) and color (vec4). Draws outer and inner border rectangles
-        // defined by ob_*/ib_* params.
         let border_vs_src = r#"
             struct VertexInput {
                 @location(0) position: vec2<f32>,
@@ -450,7 +318,8 @@ impl MilkDropPipelines {
             cache: None,
         });
 
-        let echo_vs_src = r#"
+        // ── Video echo + blur shared fullscreen UV vertex shader ─────────
+        let uv_vs_src = r#"
             struct VertexOutput {
                 @builtin(position) position: vec4<f32>,
                 @location(0) uv: vec2<f32>,
@@ -463,6 +332,10 @@ impl MilkDropPipelines {
                 return VertexOutput(vec4<f32>(x, y, 0.0, 1.0), uv);
             }
         "#;
+        let uv_vs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("MilkDrop Fullscreen UV VS"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(uv_vs_src)),
+        });
 
         let echo_fs_src = r#"
             struct MilkDropUniforms {
@@ -497,11 +370,6 @@ impl MilkDropPipelines {
                 return vec4<f32>(color.rgb, q_vars.echo_alpha);
             }
         "#;
-
-        let echo_vs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Video Echo VS"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(echo_vs_src)),
-        });
         let echo_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Video Echo FS"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(echo_fs_src)),
@@ -510,7 +378,7 @@ impl MilkDropPipelines {
             label: Some("Video Echo Pipeline"),
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &echo_vs,
+                module: &uv_vs,
                 entry_point: Some("vs_main"),
                 buffers: &[],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -548,13 +416,274 @@ impl MilkDropPipelines {
             cache: None,
         });
 
-        Self {
+        let blur_fs_src = r#"
+            @group(0) @binding(3) var blur_src: texture_2d<f32>;
+            @group(0) @binding(24) var blur_smp: sampler;
+
+            @fragment
+            fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+                var offsets: array<vec2<f32>, 25> = array<vec2<f32>, 25>(
+                    vec2<f32>(-2.0, -2.0), vec2<f32>(-1.0, -2.0), vec2<f32>(0.0, -2.0), vec2<f32>(1.0, -2.0), vec2<f32>(2.0, -2.0),
+                    vec2<f32>(-2.0, -1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(2.0, -1.0),
+                    vec2<f32>(-2.0,  0.0), vec2<f32>(-1.0,  0.0), vec2<f32>(0.0,  0.0), vec2<f32>(1.0,  0.0), vec2<f32>(2.0,  0.0),
+                    vec2<f32>(-2.0,  1.0), vec2<f32>(-1.0,  1.0), vec2<f32>(0.0,  1.0), vec2<f32>(1.0,  1.0), vec2<f32>(2.0,  1.0),
+                    vec2<f32>(-2.0,  2.0), vec2<f32>(-1.0,  2.0), vec2<f32>(0.0,  2.0), vec2<f32>(1.0,  2.0), vec2<f32>(2.0,  2.0)
+                );
+                var weights: array<f32, 25> = array<f32, 25>(
+                    0.003765, 0.015019, 0.023792, 0.015019, 0.003765,
+                    0.015019, 0.059912, 0.094907, 0.059912, 0.015019,
+                    0.023792, 0.094907, 0.150342, 0.094907, 0.023792,
+                    0.015019, 0.059912, 0.094907, 0.059912, 0.015019,
+                    0.003765, 0.015019, 0.023792, 0.015019, 0.003765
+                );
+                let tex_size = vec2<f32>(textureDimensions(blur_src, 0));
+                var color: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                for (var i: u32 = 0u; i < 25u; i = i + 1u) {
+                    let offset = offsets[i] / tex_size;
+                    color = color + textureSampleLevel(blur_src, blur_smp, uv + offset, 0.0) * weights[i];
+                }
+                return color;
+            }
+        "#;
+        let blur_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Blur FS"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(blur_fs_src)),
+        });
+        let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Blur Pipeline"),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &uv_vs,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blur_fs,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: texture_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let statics = StaticMilkDropPipelines {
             decay_pipeline,
+            border_pipeline,
+            video_echo_pipeline,
+            blur_pipeline,
+            warp_vs,
+            comp_vs,
+        };
+        *guard = Some((
+            device.clone(),
+            texture_format,
+            pipeline_layout.clone(),
+            statics.clone(),
+        ));
+        statics
+    }
+
+    /// Creates all multi-pass render pipelines, reusing cached static pipelines
+    /// (decay, border, video echo) and vertex shaders per `(device, texture_format, pipeline_layout)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        device: &wgpu::Device,
+        texture_format: wgpu::TextureFormat,
+        pipeline_layout: &wgpu::PipelineLayout,
+        warp_wgsl_source: &str,
+        composite_wgsl_source: &str,
+        per_pixel_wgsl_source: Option<&str>,
+    ) -> Self {
+        let statics = Self::get_or_create_static(device, texture_format, pipeline_layout);
+
+        // ── Warp pass pipeline ──────────────────────────────────────────
+        let warp_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Warp FS"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(warp_wgsl_source.to_string())),
+        });
+
+        let vertex_buffers = vec![Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<WarpVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+            ],
+        })];
+
+        let warp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Warp Pipeline"),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &statics.warp_vs,
+                entry_point: Some("vs_main"),
+                buffers: &vertex_buffers,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &warp_fs,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: texture_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // ── Composite pass pipeline ─────────────────────────────────────
+        let comp_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Composite FS"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(composite_wgsl_source.to_string())),
+        });
+
+        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Composite Pipeline"),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &statics.comp_vs,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 24, // pos(8) + uv(8) + rad_ang(8)
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 16,
+                            shader_location: 2,
+                        },
+                    ],
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &comp_fs,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: texture_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // ── Per-pixel pass pipeline (D-02, optional) ───────────────────
+        let per_pixel_pipeline = per_pixel_wgsl_source.map(|wgsl_src| {
+            let fullscreen_vs_src = r#"
+                struct VertexOutput {
+                    @builtin(position) position: vec4<f32>,
+                    @location(0) uv: vec2<f32>,
+                    @location(1) uv_orig: vec2<f32>,
+                };
+                @vertex
+                fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOutput {
+                    let x = f32(i32(idx) & 1) * 4.0 - 1.0;
+                    let y = f32(i32(idx) & 2) * 2.0 - 1.0;
+                    let uv = vec2<f32>(x * 0.5 + 0.5, -y * 0.5 + 0.5);
+                    return VertexOutput(vec4<f32>(x, y, 0.0, 1.0), uv, uv);
+                }
+            "#;
+            let pp_vs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Per-Pixel VS"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(fullscreen_vs_src)),
+            });
+            let pp_fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Per-Pixel FS"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(wgsl_src.to_string())),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Per-Pixel Pipeline"),
+                layout: Some(pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &pp_vs,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &pp_fs,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: texture_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+
+        Self {
+            decay_pipeline: statics.decay_pipeline,
             warp_pipeline,
             composite_pipeline,
             per_pixel_pipeline,
-            border_pipeline,
-            video_echo_pipeline,
+            border_pipeline: statics.border_pipeline,
+            video_echo_pipeline: statics.video_echo_pipeline,
         }
     }
 }

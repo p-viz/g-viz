@@ -98,6 +98,9 @@ impl Renderer {
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             trace: wgpu::Trace::Off,
         }))?;
+        device.on_uncaptured_error(std::sync::Arc::new(|err| {
+            crate::logger::error(format!("wgpu uncaptured error: {err}"));
+        }));
 
         let caps = surface.get_capabilities(&adapter);
         let format = select_surface_format(&caps.formats);

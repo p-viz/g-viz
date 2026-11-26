@@ -587,6 +587,14 @@ pub fn resolve_geometry_state_init(
     init
 }
 
+/// CPU-only preparation pass for background prefetch: parses and transpiles
+/// `shader_source` into its cached WGSL fields without touching `wgpu::Device`.
+/// Keeping GPU pipeline creation strictly on the main render thread prevents
+/// cross-thread Mesa/Vulkan deadlocks during preset transitions.
+pub fn prepare_shader_source(shader_source: &mut ShaderSource) -> Result<(), String> {
+    build_dynamic_effect(shader_source).map(|_| ())
+}
+
 /// Load a shader as a DynamicEffect, handling all format variants.
 ///
 /// Returns `Ok(DynamicEffect)` if the shader compiled successfully,
@@ -596,6 +604,22 @@ pub fn load_shader_as_effect(
     shader_source: &mut ShaderSource,
     device: &wgpu::Device,
     config: &RenderConfig,
+) -> Result<crate::vis::dynamic_effect::DynamicEffect, String> {
+    let mut effect = build_dynamic_effect(shader_source)?;
+    let init_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        use crate::vis::effect_trait::VisualEffect;
+        effect.init(device, config);
+    }))
+    .is_ok();
+    if init_ok {
+        Ok(effect)
+    } else {
+        Err(format!("Failed to init effect '{}'", shader_source.name))
+    }
+}
+
+fn build_dynamic_effect(
+    shader_source: &mut ShaderSource,
 ) -> Result<crate::vis::dynamic_effect::DynamicEffect, String> {
     let mut math_engine = None;
     let mut warp_wgsl = None;
@@ -621,29 +645,39 @@ pub fn load_shader_as_effect(
             let preset = super::milkdrop::parse_milk_file(&shader_source.path)
                 .map_err(|e| format!("Failed to parse .milk file: {}", e))?;
             has_custom_warp = preset.warp_shader.is_some();
+            texpack_texture = super::milkdrop::detect_texpack_texture(&preset);
 
             let mut params = preset.params.clone();
             for (k, v) in &preset.q_vars {
                 params.insert(k.clone(), *v);
             }
 
-            // Regenerate the compute modules here too: the registry /
-            // prefetch / hot-reload paths reuse cached WGSL, and dropping
-            // the P1/P3 modules would silently disable the GPU per-frame
-            // + geometry pipelines on reused effects.
-            let (pf_module, geo_wgsl) = generate_milkdrop_compute_modules(&preset, &params);
-            if let Some((w, state)) = &pf_module {
-                shader_source.cached_per_frame_wgsl = Some(w.clone());
-                shader_source.cached_per_frame_state = state.clone();
-            }
-            per_frame_compute_wgsl = pf_module.map(|(w, _)| w);
-            if let Some(m) = &geo_wgsl {
-                shader_source.cached_geometry_wgsl = Some(m.wgsl.clone());
-                shader_source.cached_geometry_state_slots = m.state_slots;
-                shader_source.cached_geometry_structure_static = m.structure_static;
-                shader_source.cached_geometry_custom_covered = m.custom_covered;
-                geometry_wgsl = Some((m.wgsl.clone(), m.state_slots));
-                geometry_layout = m.state_layout.clone();
+            // Reuse compute modules already transpiled during background
+            // prefetch; only regenerate if a caller populated `cached_wgsl`
+            // without them (e.g. legacy hot-reload hash-match path).
+            if shader_source.cached_per_frame_wgsl.is_some()
+                || shader_source.cached_geometry_wgsl.is_some()
+            {
+                per_frame_compute_wgsl = shader_source.cached_per_frame_wgsl.clone();
+                geometry_wgsl = shader_source
+                    .cached_geometry_wgsl
+                    .clone()
+                    .map(|w| (w, shader_source.cached_geometry_state_slots));
+            } else {
+                let (pf_module, geo_wgsl) = generate_milkdrop_compute_modules(&preset, &params);
+                if let Some((w, state)) = &pf_module {
+                    shader_source.cached_per_frame_wgsl = Some(w.clone());
+                    shader_source.cached_per_frame_state = state.clone();
+                }
+                per_frame_compute_wgsl = pf_module.map(|(w, _)| w);
+                if let Some(m) = &geo_wgsl {
+                    shader_source.cached_geometry_wgsl = Some(m.wgsl.clone());
+                    shader_source.cached_geometry_state_slots = m.state_slots;
+                    shader_source.cached_geometry_structure_static = m.structure_static;
+                    shader_source.cached_geometry_custom_covered = m.custom_covered;
+                    geometry_wgsl = Some((m.wgsl.clone(), m.state_slots));
+                    geometry_layout = m.state_layout.clone();
+                }
             }
 
             let engine = super::MathEngine::new(
@@ -657,14 +691,13 @@ pub fn load_shader_as_effect(
                 &preset.custom_shape_per_frame_eqs,
                 params,
             );
-            // Geometry state init snapshot (fresh engine: init snapshots +
-            // post-per_frame_init context are exact). Regenerated alongside
-            // the modules so reused effects never bind zeroed state.
-            shader_source.cached_geometry_state_init = resolve_geometry_state_init(
-                &engine,
-                &geometry_layout,
-                shader_source.cached_geometry_state_slots,
-            );
+            if !geometry_layout.is_empty() {
+                shader_source.cached_geometry_state_init = resolve_geometry_state_init(
+                    &engine,
+                    &geometry_layout,
+                    shader_source.cached_geometry_state_slots,
+                );
+            }
             math_engine = Some(engine);
         }
         cached.clone()
@@ -835,16 +868,7 @@ pub fn load_shader_as_effect(
             e.set_texpack_texture_name(Some(name));
         }
     }
-    let init_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        use crate::vis::effect_trait::VisualEffect;
-        effect.init(device, config);
-    }))
-    .is_ok();
-    if init_ok {
-        Ok(effect)
-    } else {
-        Err(format!("Failed to init effect '{}'", shader_source.name))
-    }
+    Ok(effect)
 }
 
 /// Try to extract the `name` field from a ShaderToy JSON file.

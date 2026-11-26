@@ -6,7 +6,128 @@ use crate::shaders::{
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+
+struct PrefetchJob {
+    registry: Arc<Mutex<Option<EffectRegistry>>>,
+    name: String,
+    path: PathBuf,
+    shader_source: Option<ShaderSource>,
+    device: Arc<wgpu::Device>,
+    config: RenderConfig,
+    generation: u64,
+    state: Option<Arc<Mutex<TransientState>>>,
+}
+
+fn prefetch_worker() -> &'static mpsc::Sender<PrefetchJob> {
+    static TX: OnceLock<mpsc::Sender<PrefetchJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PrefetchJob>();
+        std::thread::Builder::new()
+            .name("preset-prefetch".to_string())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    // Skip stale pre-resize jobs or presets already compiled on the main thread.
+                    let should_skip = {
+                        let guard = lock_safe(&job.registry);
+                        match guard.as_ref() {
+                            Some(registry) => {
+                                if registry.cache_generation != job.generation
+                                    || registry.cache.iter().any(|(n, _)| n == &job.name)
+                                {
+                                    lock_safe(&registry.in_flight).remove(&job.name);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            None => true,
+                        }
+                    };
+                    if should_skip {
+                        continue;
+                    }
+
+                    // Perform full CPU transpile + GPU pipeline compilation on this single
+                    // serialized background worker so transitions never stall the render thread.
+                    let compile_res: Result<(Box<dyn VisualEffect>, ShaderSource), String> =
+                        match job.shader_source {
+                            Some(mut src) => {
+                                load_shader_as_effect(&mut src, &job.device, &job.config)
+                                    .map(|eff| (Box::new(eff) as Box<dyn VisualEffect>, src))
+                            }
+                            None => read_shader_source(&job.path)
+                                .map_err(|e| format!("Prefetch read error: {e}"))
+                                .and_then(|mut src| {
+                                    load_shader_as_effect(&mut src, &job.device, &job.config)
+                                        .map(|eff| (Box::new(eff) as Box<dyn VisualEffect>, src))
+                                        .map_err(|e| format!("Prefetch compile error: {e}"))
+                                }),
+                        };
+
+                    let mut guard = lock_safe(&job.registry);
+                    if let Some(registry) = guard.as_mut() {
+                        lock_safe(&registry.in_flight).remove(&job.name);
+                        match compile_res {
+                            Ok((effect, new_src)) => {
+                                if let Some(idx) = registry.find_by_name(&job.name) {
+                                    let should_update = match registry.presets[idx].shader_source {
+                                        None => true,
+                                        Some(ref old_src) => old_src.hash == new_src.hash,
+                                    };
+                                    if should_update {
+                                        if !new_src.name.is_empty() && new_src.name != job.name {
+                                            let old_name = registry.presets[idx].name.clone();
+                                            registry.presets[idx].name = new_src.name.clone();
+                                            tracing::info!(
+                                                "Prefetch: renamed preset from '{}' to '{}'",
+                                                old_name,
+                                                new_src.name
+                                            );
+                                        }
+                                        registry.presets[idx].shader_source = Some(new_src);
+                                    }
+                                    let cache_name = registry.presets[idx].name.clone();
+                                    // Only insert the GPU-compiled effect if no resize invalidated it.
+                                    if registry.cache_generation == job.generation
+                                        && !registry.cache.iter().any(|(n, _)| n == &cache_name)
+                                    {
+                                        registry.cache.push_back((cache_name.clone(), effect));
+                                        registry.evict_lru_preserving_active();
+                                        tracing::info!(
+                                            "Prefetched and cached preset: {}",
+                                            cache_name
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    "Prefetch compilation failed for '{}': {}",
+                                    job.name,
+                                    e
+                                );
+                                let ctx = crate::shaders::ShaderErrorContext::for_file(
+                                    crate::shaders::ShaderStage::Registry,
+                                    job.path.display().to_string(),
+                                );
+                                crate::shaders::log_shader_error_with(&job.name, &e, Some(&ctx));
+                                if let Some(ref state_arc) = job.state
+                                    && let Ok(mut s) = state_arc.lock()
+                                {
+                                    s.last_hot_reload_error = Some(e);
+                                    s.hot_reload_error_frames_remaining = 120;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn preset-prefetch worker");
+        tx
+    })
+}
 
 fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -39,6 +160,7 @@ pub struct EffectRegistry {
     pub cache: VecDeque<(String, Box<dyn VisualEffect>)>,
     pub active: usize,
     pub in_flight: Arc<Mutex<HashSet<String>>>,
+    cache_generation: u64,
     dev_mode: bool,
     last_preset_skipped_reason: Option<String>,
     /// g-viz divergence (upstream-worthy): warn once per distinct skip
@@ -59,6 +181,7 @@ impl EffectRegistry {
             cache: VecDeque::new(),
             active: 0,
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            cache_generation: 0,
             dev_mode: false,
             last_preset_skipped_reason: None,
             warned_skip_keys: HashSet::new(),
@@ -308,153 +431,61 @@ impl EffectRegistry {
         config: RenderConfig,
         state: Option<Arc<Mutex<TransientState>>>,
     ) {
-        // 1. Lock registry to check cache, in-flight status, and get cached shader_source
-        let (name, source, shader_source) = {
+        // 1. Lock registry to check cache/in-flight status and snapshot job inputs.
+        let job = {
             let mut guard = lock_safe(&self_arc);
             if let Some(registry) = guard.as_mut() {
                 if registry.presets.is_empty() {
                     return;
                 }
                 let idx = target_index % registry.presets.len();
-                let name = registry.presets[idx].name.clone();
-
-                // Check cache
-                if registry.cache.iter().any(|(n, _)| n == &name) {
+                if registry.is_cached(idx) {
                     return;
                 }
-
-                // Check in-flight
+                let PresetSource::File(path, _) = &registry.presets[idx].source else {
+                    return;
+                };
+                let name = registry.presets[idx].name.clone();
                 let mut in_flight_guard = lock_safe(&registry.in_flight);
                 if in_flight_guard.contains(&name) {
                     return;
                 }
-
-                // Mark as in-flight
                 in_flight_guard.insert(name.clone());
-                (
+                PrefetchJob {
+                    registry: Arc::clone(&self_arc),
                     name,
-                    registry.presets[idx].source.clone(),
-                    registry.presets[idx].shader_source.clone(),
-                )
+                    path: path.clone(),
+                    shader_source: registry.presets[idx].shader_source.clone(),
+                    device,
+                    config,
+                    generation: registry.cache_generation,
+                    state,
+                }
             } else {
                 return;
             }
         };
 
-        // 2. Spawn thread to compile the preset in background
-        let self_arc_clone = Arc::clone(&self_arc);
-        std::thread::Builder::new()
-            .name(format!("prefetch-{}", name))
-            .stack_size(4 * 1024 * 1024)
-            .spawn(move || {
-                let prefetch_path = if let PresetSource::File(p, _) = &source {
-                    Some(p.clone())
-                } else {
-                    None
-                };
-                let effect_res: Result<(Box<dyn VisualEffect>, Option<ShaderSource>), String> =
-                    match &source {
-                        PresetSource::BuiltInEqualiser => {
-                            let mut eq = crate::vis::equaliser_bars::EqualiserBarsEffect::new();
-                            eq.init(&device, &config);
-                            Ok((Box::new(eq), None))
-                        }
-                        PresetSource::BuiltInSpectrogram => {
-                            let mut spec = crate::vis::spectrogram::SpectrogramEffect::new();
-                            spec.init(&device, &config);
-                            Ok((Box::new(spec), None))
-                        }
-                        PresetSource::BuiltInGlitch => {
-                            let mut glitch = crate::vis::glitch::GlitchCutEffect::new();
-                            glitch.init(&device, &config);
-                            Ok((Box::new(glitch), None))
-                        }
-                        PresetSource::File(path, _format) => {
-                            let read_res = match shader_source {
-                                Some(s) => Ok(s),
-                                None => read_shader_source(path)
-                                    .map_err(|e| format!("Prefetch read error: {}", e)),
-                            };
-                            match read_res {
-                                Ok(mut src) => {
-                                    match load_shader_as_effect(&mut src, &device, &config) {
-                                        Ok(dynamic_effect) => {
-                                            Ok((Box::new(dynamic_effect), Some(src)))
-                                        }
-                                        Err(e) => Err(format!("Prefetch compile error: {}", e)),
-                                    }
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                    };
+        // 2. Enqueue onto the single serialized prefetch worker (CPU + GPU compile).
+        let _ = prefetch_worker().send(job);
+    }
 
-                // Insert into cache and remove from in-flight
-                let mut guard = lock_safe(&self_arc_clone);
-                if let Some(registry) = guard.as_mut() {
-                    lock_safe(&registry.in_flight).remove(&name);
-
-                    if let Ok((effect, updated_src)) = effect_res {
-                        // Store the loaded/transpiled shader source back in the metadata
-                        if let Some(idx) = registry.find_by_name(&name) {
-                            if let Some(ref new_src) = updated_src {
-                                let should_update = match registry.presets[idx].shader_source {
-                                    None => true,
-                                    Some(ref old_src) => old_src.hash == new_src.hash,
-                                };
-                                if should_update {
-                                    // Update preset name from shader source (JSON name field may differ from file stem)
-                                    if !new_src.name.is_empty() && new_src.name != name {
-                                        let old_name = registry.presets[idx].name.clone();
-                                        registry.presets[idx].name = new_src.name.clone();
-                                        tracing::info!(
-                                            "Prefetch: renamed preset from '{}' to '{}'",
-                                            old_name,
-                                            new_src.name
-                                        );
-                                    }
-                                    registry.presets[idx].shader_source = updated_src;
-                                }
-                            }
-
-                            let cache_name = registry.presets[idx].name.clone();
-
-                            // Ensure it wasn't compiled by another thread/path in the meantime
-                            if !registry.cache.iter().any(|(n, _)| n == &cache_name) {
-                                registry.cache.push_back((cache_name.clone(), effect));
-                                if registry.cache.len() > registry.cache_capacity() {
-                                    registry.cache.pop_front();
-                                }
-                                tracing::info!("Prefetched and cached preset: {}", cache_name);
-                            }
-                        }
-                    } else if let Err(e) = effect_res {
-                        tracing::debug!("Prefetch compilation failed for '{}': {}", name, e);
-                        let ctx = if let Some(p) = prefetch_path.as_ref() {
-                            crate::shaders::ShaderErrorContext::for_file(
-                                crate::shaders::ShaderStage::Registry,
-                                p.display().to_string(),
-                            )
-                        } else {
-                            crate::shaders::ShaderErrorContext::stage(
-                                crate::shaders::ShaderStage::Registry,
-                            )
-                        };
-                        crate::shaders::log_shader_error_with(&name, &e, Some(&ctx));
-                        if let Some(ref state_arc) = state
-                            && let Ok(mut s) = state_arc.lock()
-                        {
-                            s.last_hot_reload_error = Some(e.clone());
-                            s.hot_reload_error_frames_remaining = 120;
-                        }
-                    }
-                }
-            })
-            .unwrap();
+    /// Evict oldest cached entries beyond capacity while preserving the active preset.
+    fn evict_lru_preserving_active(&mut self) {
+        let cap = self.cache_capacity();
+        let active_name = self.active_name().to_string();
+        while self.cache.len() > cap {
+            if let Some(pos) = self.cache.iter().position(|(n, _)| n != &active_name) {
+                self.cache.remove(pos);
+            } else {
+                self.cache.pop_front();
+            }
+        }
     }
 
     pub fn init_all(&mut self, _device: &wgpu::Device, _config: &RenderConfig) {
         // Clearing the cache forces on-demand recompilation under the new configuration/resolution
+        self.cache_generation = self.cache_generation.wrapping_add(1);
         self.cache.clear();
     }
 
@@ -467,8 +498,9 @@ impl EffectRegistry {
             return false;
         }
         let idx = index % self.presets.len();
-        let name = &self.presets[idx].name;
-        self.cache.iter().any(|(n, _)| n == name)
+        let preset = &self.presets[idx];
+        self.cache.iter().any(|(n, _)| n == &preset.name)
+            || !matches!(preset.source, PresetSource::File(_, _))
     }
 
     pub fn is_in_flight(&self, index: usize) -> bool {

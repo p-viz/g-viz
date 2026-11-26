@@ -283,7 +283,8 @@ impl PresetState {
                 .iter()
                 .position(|&idx| idx == self.current_preset)
                 .unwrap_or(0);
-            (current_pos as i32 - 1 + order.len() as i32) as usize % order.len()
+            let prev_pos = (current_pos as i32 - 1 + order.len() as i32) as usize % order.len();
+            order[prev_pos]
         } else if self.current_preset > 0 {
             self.current_preset - 1
         } else {
@@ -644,5 +645,29 @@ mod tests {
 
         state.cycle_info_mode();
         assert_eq!(state.ui.info_mode, InfoBarMode::Hidden);
+    }
+
+    #[test]
+    fn test_peek_next_and_prev_match_shuffle_cycle() {
+        let mut preset = PresetState {
+            total_presets: 5,
+            preset_shuffle: true,
+            preset_shuffle_order: vec![3, 1, 4, 0, 2],
+            current_preset: 3,
+            ..Default::default()
+        };
+
+        // Forward peek must match cycle_preset_with_shuffle()
+        let expected_next = preset.peek_next_preset();
+        assert_eq!(expected_next, 1);
+        preset.cycle_preset_with_shuffle();
+        assert_eq!(preset.current_preset, expected_next);
+
+        // Backward peek must return the preset index from the shuffle order, not the position
+        preset.current_preset = 3;
+        let expected_prev = preset.peek_prev_preset();
+        assert_eq!(expected_prev, 2);
+        preset.cycle_preset_prev_with_shuffle();
+        assert_eq!(preset.current_preset, expected_prev);
     }
 }
