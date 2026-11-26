@@ -1,6 +1,16 @@
 use crate::shaders::GeometryVertex;
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 use wgpu;
+
+type SharedGeomCache = (
+    wgpu::Device,
+    wgpu::TextureFormat,
+    Arc<GeometryPipelines>,
+    wgpu::BindGroupLayout,
+);
+
+static SHARED_GEOM_PIPELINES: Mutex<Option<SharedGeomCache>> = Mutex::new(None);
 
 /// MilkDrop geometry pipeline collection for custom shape/wave rendering.
 ///
@@ -24,6 +34,32 @@ pub struct GeometryPipelines {
 }
 
 impl GeometryPipelines {
+    /// Returns cached geometry pipelines and bind group layout for `(device, texture_format)`,
+    /// compiling them once per device/format instead of on every MilkDrop preset init.
+    pub fn get_or_create(
+        device: &wgpu::Device,
+        texture_format: wgpu::TextureFormat,
+    ) -> (Arc<Self>, wgpu::BindGroupLayout) {
+        let mut guard = SHARED_GEOM_PIPELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_dev, cached_fmt, pipes, bgl)) = guard.as_ref()
+            && cached_dev == device
+            && *cached_fmt == texture_format
+        {
+            return (Arc::clone(pipes), bgl.clone());
+        }
+        let (pipes, bgl) = Self::new(device, texture_format);
+        let pipes = Arc::new(pipes);
+        *guard = Some((
+            device.clone(),
+            texture_format,
+            Arc::clone(&pipes),
+            bgl.clone(),
+        ));
+        (pipes, bgl)
+    }
+
     /// Creates all geometry pipelines with the given device and texture
     /// format. Returns them together with the texture bind group layout
     /// (feedback @3 + sampler @24) used by every geometry pipeline.

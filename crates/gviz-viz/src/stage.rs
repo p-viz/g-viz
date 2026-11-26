@@ -1839,24 +1839,28 @@ impl Stage for VizStage {
         self.height = height.max(1);
 
         // Update the shared render config (hot-reload compiles pick it up)
-        // and rebuild the registry + offscreen targets: cached effects and
-        // scene/feedback/intermediate textures own old-size resources.
+        // and recreate offscreen targets + GPU effect cache for the new size,
+        // preserving the preset list, active preset index, and cached WGSL.
         let config = self.render_config();
         if let Ok(mut cfg) = self.render_cfg_shared.lock() {
             *cfg = config.clone();
         }
+        self.transition = None;
+        self.pending_transition = None;
         self.scene_target = create_render_texture(&self.device, &config);
         self.feedback_target = create_render_texture(&self.device, &config);
         self.intermediate_target = create_render_texture(&self.device, &config);
-        *self.registry.lock().expect("registry mutex poisoned") =
-            Some(Self::build_registry(&self.preset_dir, self.dev_mode));
+        let active = self.registry_owned(|reg| {
+            let active = reg.active_index();
+            reg.init_all(&self.device, &config);
+            active
+        });
 
-        let active = self.registry_owned(|reg| reg.active_index());
         self.apply_activation(active);
         self.prefetch_neighbors();
         self.last_error_logged = None;
         gviz_shell::logger::debug(format!(
-            "VizStage: resized to {}x{}",
+            "VizStage: resized to {}x{} (kept preset {active})",
             self.width, self.height
         ));
     }

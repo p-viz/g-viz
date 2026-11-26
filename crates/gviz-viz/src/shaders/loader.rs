@@ -652,23 +652,32 @@ fn build_dynamic_effect(
                 params.insert(k.clone(), *v);
             }
 
-            // Regenerate the compute modules here too: the registry /
-            // prefetch / hot-reload paths reuse cached WGSL, and dropping
-            // the P1/P3 modules would silently disable the GPU per-frame
-            // + geometry pipelines on reused effects.
-            let (pf_module, geo_wgsl) = generate_milkdrop_compute_modules(&preset, &params);
-            if let Some((w, state)) = &pf_module {
-                shader_source.cached_per_frame_wgsl = Some(w.clone());
-                shader_source.cached_per_frame_state = state.clone();
-            }
-            per_frame_compute_wgsl = pf_module.map(|(w, _)| w);
-            if let Some(m) = &geo_wgsl {
-                shader_source.cached_geometry_wgsl = Some(m.wgsl.clone());
-                shader_source.cached_geometry_state_slots = m.state_slots;
-                shader_source.cached_geometry_structure_static = m.structure_static;
-                shader_source.cached_geometry_custom_covered = m.custom_covered;
-                geometry_wgsl = Some((m.wgsl.clone(), m.state_slots));
-                geometry_layout = m.state_layout.clone();
+            // Reuse compute modules already transpiled during background
+            // prefetch; only regenerate if a caller populated `cached_wgsl`
+            // without them (e.g. legacy hot-reload hash-match path).
+            if shader_source.cached_per_frame_wgsl.is_some()
+                || shader_source.cached_geometry_wgsl.is_some()
+            {
+                per_frame_compute_wgsl = shader_source.cached_per_frame_wgsl.clone();
+                geometry_wgsl = shader_source
+                    .cached_geometry_wgsl
+                    .clone()
+                    .map(|w| (w, shader_source.cached_geometry_state_slots));
+            } else {
+                let (pf_module, geo_wgsl) = generate_milkdrop_compute_modules(&preset, &params);
+                if let Some((w, state)) = &pf_module {
+                    shader_source.cached_per_frame_wgsl = Some(w.clone());
+                    shader_source.cached_per_frame_state = state.clone();
+                }
+                per_frame_compute_wgsl = pf_module.map(|(w, _)| w);
+                if let Some(m) = &geo_wgsl {
+                    shader_source.cached_geometry_wgsl = Some(m.wgsl.clone());
+                    shader_source.cached_geometry_state_slots = m.state_slots;
+                    shader_source.cached_geometry_structure_static = m.structure_static;
+                    shader_source.cached_geometry_custom_covered = m.custom_covered;
+                    geometry_wgsl = Some((m.wgsl.clone(), m.state_slots));
+                    geometry_layout = m.state_layout.clone();
+                }
             }
 
             let engine = super::MathEngine::new(
@@ -682,14 +691,13 @@ fn build_dynamic_effect(
                 &preset.custom_shape_per_frame_eqs,
                 params,
             );
-            // Geometry state init snapshot (fresh engine: init snapshots +
-            // post-per_frame_init context are exact). Regenerated alongside
-            // the modules so reused effects never bind zeroed state.
-            shader_source.cached_geometry_state_init = resolve_geometry_state_init(
-                &engine,
-                &geometry_layout,
-                shader_source.cached_geometry_state_slots,
-            );
+            if !geometry_layout.is_empty() {
+                shader_source.cached_geometry_state_init = resolve_geometry_state_init(
+                    &engine,
+                    &geometry_layout,
+                    shader_source.cached_geometry_state_slots,
+                );
+            }
             math_engine = Some(engine);
         }
         cached.clone()
