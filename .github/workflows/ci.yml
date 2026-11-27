@@ -14,7 +14,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_NET_GIT_FETCH_WITH_CLI: true
 
 jobs:
   ci:
@@ -23,17 +22,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
-      - name: Configure git to fetch private l-viz dependency
-        shell: bash
-        env:
-          L_VIZ_GIT_PAT: ${{ secrets.L_VIZ_GIT_PAT }}
-        run: |
-          if [ -z "$L_VIZ_GIT_PAT" ]; then
-            echo "::error::L_VIZ_GIT_PAT secret is missing or empty"
-            exit 1
-          fi
-          git config --global url."https://x-access-token:${L_VIZ_GIT_PAT}@github.com/p-viz/l-viz".insteadOf "https://github.com/p-viz/l-viz"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -80,17 +68,6 @@ jobs:
         os: [windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-
-      - name: Configure git to fetch private l-viz dependency
-        shell: bash
-        env:
-          L_VIZ_GIT_PAT: ${{ secrets.L_VIZ_GIT_PAT }}
-        run: |
-          if [ -z "$L_VIZ_GIT_PAT" ]; then
-            echo "::error::L_VIZ_GIT_PAT secret is missing or empty"
-            exit 1
-          fi
-          git config --global url."https://x-access-token:${L_VIZ_GIT_PAT}@github.com/p-viz/l-viz".insteadOf "https://github.com/p-viz/l-viz"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
