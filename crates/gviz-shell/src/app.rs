@@ -62,13 +62,14 @@ pub type DrawUiFn = Box<dyn FnMut(&Ui, f32, f32, &Config) -> UiActions>;
 
 /// Factory creating the visualization stage once GPU resources exist.
 ///
-/// Receives cloned device/queue handles, the swapchain format, the initial
-/// surface size in physical pixels, and the loaded config (for initial
-/// tuning values).
+/// Receives cloned device/queue handles, the active GPU backend, the swapchain
+/// format, the initial surface size in physical pixels, and the loaded config
+/// (for initial tuning values).
 pub type StageFactory<S> = Box<
     dyn FnOnce(
         wgpu::Device,
         wgpu::Queue,
+        wgpu::Backend,
         wgpu::TextureFormat,
         (u32, u32),
         &Config,
@@ -164,6 +165,7 @@ impl<S: Stage> Application<S> {
         let stage = stage_factory(
             renderer.device_clone(),
             renderer.queue_clone(),
+            renderer.backend(),
             format,
             size,
             &config,

@@ -2,7 +2,8 @@ use super::effect_trait::VisualEffect;
 use crate::engine::state::TransientState;
 use crate::renderer::RenderConfig;
 use crate::shaders::{
-    Diagnostic, ShaderFormat, ShaderSource, load_shader_as_effect, read_shader_source,
+    Diagnostic, ShaderFormat, ShaderSource, load_shader_as_effect, prepare_shader_source,
+    read_shader_source,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ struct PrefetchJob {
     device: Arc<wgpu::Device>,
     config: RenderConfig,
     generation: u64,
+    gpu_compile: bool,
     state: Option<Arc<Mutex<TransientState>>>,
 }
 
@@ -28,14 +30,19 @@ fn prefetch_worker() -> &'static mpsc::Sender<PrefetchJob> {
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    // Skip stale pre-resize jobs or presets already compiled on the main thread.
+                    // Skip stale pre-resize jobs or presets already compiled/prepared.
                     let should_skip = {
                         let guard = lock_safe(&job.registry);
                         match guard.as_ref() {
                             Some(registry) => {
-                                if registry.cache_generation != job.generation
-                                    || registry.cache.iter().any(|(n, _)| n == &job.name)
-                                {
+                                let already_done = if job.gpu_compile {
+                                    registry.cache.iter().any(|(n, _)| n == &job.name)
+                                } else {
+                                    registry
+                                        .find_by_name(&job.name)
+                                        .is_some_and(|idx| registry.is_ready_for_switch(idx))
+                                };
+                                if registry.cache_generation != job.generation || already_done {
                                     lock_safe(&registry.in_flight).remove(&job.name);
                                     true
                                 } else {
@@ -49,28 +56,50 @@ fn prefetch_worker() -> &'static mpsc::Sender<PrefetchJob> {
                         continue;
                     }
 
-                    // Perform full CPU transpile + GPU pipeline compilation on this single
-                    // serialized background worker so transitions never stall the render thread.
-                    let compile_res: Result<(Box<dyn VisualEffect>, ShaderSource), String> =
-                        match job.shader_source {
-                            Some(mut src) => {
-                                load_shader_as_effect(&mut src, &job.device, &job.config)
-                                    .map(|eff| (Box::new(eff) as Box<dyn VisualEffect>, src))
+                    // On Vulkan/DX12/Metal (`gpu_compile == true`), run full CPU transpile +
+                    // GPU pipeline compile on this background worker so transitions never stall
+                    // the render thread. On OpenGL/GLES (`gpu_compile == false`), wgpu-hal guards
+                    // a single EGL context with a global mutex (6s timeout) — touching `Device`
+                    // from a background thread hitches active frames and can panic on heavy
+                    // shaders, so keep background work strictly CPU-only (read + transpile).
+                    let compile_res: Result<(Option<Box<dyn VisualEffect>>, ShaderSource), String> =
+                        if job.gpu_compile {
+                            match job.shader_source {
+                                Some(mut src) => {
+                                    load_shader_as_effect(&mut src, &job.device, &job.config).map(
+                                        |eff| (Some(Box::new(eff) as Box<dyn VisualEffect>), src),
+                                    )
+                                }
+                                None => read_shader_source(&job.path)
+                                    .map_err(|e| format!("Prefetch read error: {e}"))
+                                    .and_then(|mut src| {
+                                        load_shader_as_effect(&mut src, &job.device, &job.config)
+                                            .map(|eff| {
+                                                (Some(Box::new(eff) as Box<dyn VisualEffect>), src)
+                                            })
+                                            .map_err(|e| format!("Prefetch compile error: {e}"))
+                                    }),
                             }
-                            None => read_shader_source(&job.path)
-                                .map_err(|e| format!("Prefetch read error: {e}"))
-                                .and_then(|mut src| {
-                                    load_shader_as_effect(&mut src, &job.device, &job.config)
-                                        .map(|eff| (Box::new(eff) as Box<dyn VisualEffect>, src))
-                                        .map_err(|e| format!("Prefetch compile error: {e}"))
-                                }),
+                        } else {
+                            match job.shader_source {
+                                Some(mut src) => {
+                                    prepare_shader_source(&mut src).map(|()| (None, src))
+                                }
+                                None => read_shader_source(&job.path)
+                                    .map_err(|e| format!("Prefetch read error: {e}"))
+                                    .and_then(|mut src| {
+                                        prepare_shader_source(&mut src)
+                                            .map(|()| (None, src))
+                                            .map_err(|e| format!("Prefetch prepare error: {e}"))
+                                    }),
+                            }
                         };
 
                     let mut guard = lock_safe(&job.registry);
                     if let Some(registry) = guard.as_mut() {
                         lock_safe(&registry.in_flight).remove(&job.name);
                         match compile_res {
-                            Ok((effect, new_src)) => {
+                            Ok((maybe_effect, new_src)) => {
                                 if let Some(idx) = registry.find_by_name(&job.name) {
                                     let should_update = match registry.presets[idx].shader_source {
                                         None => true,
@@ -90,13 +119,20 @@ fn prefetch_worker() -> &'static mpsc::Sender<PrefetchJob> {
                                     }
                                     let cache_name = registry.presets[idx].name.clone();
                                     // Only insert the GPU-compiled effect if no resize invalidated it.
-                                    if registry.cache_generation == job.generation
-                                        && !registry.cache.iter().any(|(n, _)| n == &cache_name)
-                                    {
-                                        registry.cache.push_back((cache_name.clone(), effect));
-                                        registry.evict_lru_preserving_active();
+                                    if let Some(effect) = maybe_effect {
+                                        if registry.cache_generation == job.generation
+                                            && !registry.cache.iter().any(|(n, _)| n == &cache_name)
+                                        {
+                                            registry.cache.push_back((cache_name.clone(), effect));
+                                            registry.evict_lru_preserving_active();
+                                            tracing::info!(
+                                                "Prefetched and cached preset: {}",
+                                                cache_name
+                                            );
+                                        }
+                                    } else {
                                         tracing::info!(
-                                            "Prefetched and cached preset: {}",
+                                            "Prefetched (CPU-only) preset: {}",
                                             cache_name
                                         );
                                     }
@@ -161,6 +197,7 @@ pub struct EffectRegistry {
     pub active: usize,
     pub in_flight: Arc<Mutex<HashSet<String>>>,
     cache_generation: u64,
+    background_gpu_compile: bool,
     dev_mode: bool,
     last_preset_skipped_reason: Option<String>,
     /// g-viz divergence (upstream-worthy): warn once per distinct skip
@@ -182,10 +219,22 @@ impl EffectRegistry {
             active: 0,
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             cache_generation: 0,
+            background_gpu_compile: true,
             dev_mode: false,
             last_preset_skipped_reason: None,
             warned_skip_keys: HashSet::new(),
         }
+    }
+
+    /// Control whether background prefetch compiles GPU pipelines (`true` on
+    /// Vulkan/DX12/Metal) or stays CPU-only (`false` on OpenGL/GLES where a
+    /// single EGL context mutex is shared across threads).
+    pub fn set_background_gpu_compile(&mut self, enabled: bool) {
+        self.background_gpu_compile = enabled;
+    }
+
+    pub fn background_gpu_compile(&self) -> bool {
+        self.background_gpu_compile
     }
 
     pub fn register_builtin(&mut self, name: &str, source: PresetSource) {
@@ -439,7 +488,7 @@ impl EffectRegistry {
                     return;
                 }
                 let idx = target_index % registry.presets.len();
-                if registry.is_cached(idx) {
+                if registry.is_ready_for_switch(idx) {
                     return;
                 }
                 let PresetSource::File(path, _) = &registry.presets[idx].source else {
@@ -459,6 +508,7 @@ impl EffectRegistry {
                     device,
                     config,
                     generation: registry.cache_generation,
+                    gpu_compile: registry.background_gpu_compile,
                     state,
                 }
             } else {
@@ -501,6 +551,23 @@ impl EffectRegistry {
         let preset = &self.presets[idx];
         self.cache.iter().any(|(n, _)| n == &preset.name)
             || !matches!(preset.source, PresetSource::File(_, _))
+    }
+
+    /// True when the background prefetch stage for `index` has completed:
+    /// full GPU cache presence on Vulkan/DX12/Metal, or CPU-transpiled WGSL
+    /// (or GPU cache) on OpenGL/GLES where GPU pipelines compile on the main thread.
+    pub fn is_ready_for_switch(&self, index: usize) -> bool {
+        if self.is_cached(index) {
+            return true;
+        }
+        if self.background_gpu_compile || self.presets.is_empty() {
+            return false;
+        }
+        let idx = index % self.presets.len();
+        self.presets[idx]
+            .shader_source
+            .as_ref()
+            .is_some_and(|src| src.cached_wgsl.is_some())
     }
 
     pub fn is_in_flight(&self, index: usize) -> bool {
@@ -702,5 +769,45 @@ mod tests {
             }));
         }
         assert_eq!(registry.cache_capacity(), MAX_CACHED_EFFECTS);
+    }
+
+    #[test]
+    fn test_is_ready_for_switch_respects_background_gpu_compile_mode() {
+        let mut registry = EffectRegistry::new();
+        registry.register_external(
+            "file_preset".to_string(),
+            PathBuf::from("dummy.glsl"),
+            ShaderFormat::GlslShaderToy,
+            None,
+        );
+
+        assert!(!registry.is_ready_for_switch(0));
+
+        registry.presets[0].shader_source = Some(ShaderSource {
+            path: PathBuf::from("dummy.glsl"),
+            name: "file_preset".to_string(),
+            source: String::new(),
+            format: ShaderFormat::GlslShaderToy,
+            isf_metadata: None,
+            shadertoy_metadata: None,
+            hash: 1,
+            cached_wgsl: Some("wgsl".to_string()),
+            cached_warp_wgsl: None,
+            cached_comp_wgsl: None,
+            cached_per_pixel_wgsl: None,
+            cached_geometry_wgsl: None,
+            cached_geometry_state_slots: 0,
+            cached_geometry_state_init: Vec::new(),
+            cached_geometry_structure_static: true,
+            cached_geometry_custom_covered: true,
+            cached_per_frame_wgsl: None,
+            cached_per_frame_state: Vec::new(),
+        });
+
+        assert!(registry.background_gpu_compile());
+        assert!(!registry.is_ready_for_switch(0));
+
+        registry.set_background_gpu_compile(false);
+        assert!(registry.is_ready_for_switch(0));
     }
 }

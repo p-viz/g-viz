@@ -37,14 +37,42 @@ pub enum FrameOutcome {
     Reconfigured,
 }
 
+/// Owned copy of a window's raw display handle so `wgpu::Instance` can bind to
+/// the real Wayland/X11 display on EGL/GLES backends instead of falling back
+/// to `EGL_PLATFORM_SURFACELESS_MESA`.
+///
+/// # Safety
+/// Valid only while the originating `sdl3::video::Window` remains alive;
+/// `Application` drops `Renderer` before `window` per [`Renderer::new`]'s
+/// safety contract.
+#[derive(Debug)]
+struct OwnedRawDisplayHandle(wgpu::rwh::RawDisplayHandle);
+
+// SAFETY: The raw display handle is only consumed on the main thread during
+// `wgpu::Instance::new`, and the underlying SDL3 display outlives `Renderer`.
+unsafe impl Send for OwnedRawDisplayHandle {}
+unsafe impl Sync for OwnedRawDisplayHandle {}
+
+impl wgpu::rwh::HasDisplayHandle for OwnedRawDisplayHandle {
+    fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+        // SAFETY: Valid for the lifetime of `Renderer` per `Renderer::new`'s
+        // drop-order contract.
+        Ok(unsafe { wgpu::rwh::DisplayHandle::borrow_raw(self.0) })
+    }
+}
+
 pub struct Renderer {
-    /// Retained for future surface-recreation-on-loss handling.
+    // Drop surface before device/queue/instance so swapchain teardown runs
+    // while the underlying device and EGL/Vulkan display are still alive.
+    surface: wgpu::Surface<'static>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    /// Retained for future surface-recreation-on-loss handling and EGL display lifetime.
     #[allow(dead_code)]
     instance: wgpu::Instance,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    supported_present_modes: Vec<wgpu::PresentMode>,
+    backend: wgpu::Backend,
     clear_color: wgpu::Color,
 }
 
@@ -52,13 +80,18 @@ impl Renderer {
     /// Initialize instance/adapter/device and configure the surface.
     ///
     /// # Safety contract on drop order
-    /// The returned renderer holds a `'static` surface created from raw
-    /// window handles copied out of `window`. The caller must ensure the
-    /// window outlives the renderer (enforced by explicit shutdown ordering
-    /// in `app::Application`).
+    /// The returned renderer holds a `'static` instance display handle and
+    /// surface created from raw window handles copied out of `window`. The
+    /// caller must ensure the window outlives the renderer (enforced by
+    /// explicit shutdown ordering in `app::Application`).
     pub fn new(window: &sdl3::video::Window) -> Result<Self, RenderError> {
+        use wgpu::rwh::HasDisplayHandle as _;
+
+        let raw_display = window.display_handle()?.as_raw();
         let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+                Box::new(OwnedRawDisplayHandle(raw_display)),
+            ));
 
         // SAFETY: `window` outlives the renderer per the documented contract;
         // the target copies plain handle data.
@@ -98,10 +131,16 @@ impl Renderer {
             required_features |= wgpu::Features::FLOAT32_FILTERABLE;
         }
 
+        let required_limits = if info.backend == wgpu::Backend::Gl {
+            adapter.limits()
+        } else {
+            wgpu::Limits::default()
+        };
+
         let (device, queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("gviz-device"),
             required_features,
-            required_limits: wgpu::Limits::default(),
+            required_limits,
             memory_hints,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             trace: wgpu::Trace::Off,
@@ -112,17 +151,23 @@ impl Renderer {
 
         let caps = surface.get_capabilities(&adapter);
         let format = select_surface_format(&caps.formats);
+        let present_mode = select_present_mode(wgpu::PresentMode::Mailbox, &caps.present_modes);
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+            usage |= wgpu::TextureUsages::COPY_DST;
+        }
         let (width, height) = window.size_in_pixels();
 
         let config = wgpu::SurfaceConfiguration {
-            // COPY_DST: the viz stage composites into an offscreen scene
-            // target and copies it here (same format, same size).
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            // COPY_DST when supported: the viz stage composites into an offscreen
+            // scene target and copies it here at native size (or falls back to a
+            // fullscreen blit pass when COPY_DST isn't supported, e.g. GLES).
+            usage,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
             height: height.max(1),
-            present_mode: wgpu::PresentMode::Mailbox,
+            present_mode,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             desired_maximum_frame_latency: 2,
             view_formats: vec![],
@@ -130,13 +175,19 @@ impl Renderer {
         surface.configure(&device, &config);
 
         Ok(Self {
-            instance,
-            device,
-            queue,
             surface,
+            queue,
+            device,
+            instance,
             config,
+            supported_present_modes: caps.present_modes,
+            backend: info.backend,
             clear_color: CLEAR_COLOR,
         })
+    }
+
+    pub fn backend(&self) -> wgpu::Backend {
+        self.backend
     }
 
     pub fn format(&self) -> wgpu::TextureFormat {
@@ -166,7 +217,10 @@ impl Renderer {
     /// Reconfiguration waits for GPU idle internally before swapping the
     /// swapchain configuration.
     pub fn set_present_mode(&mut self, requested: PresentMode) {
-        let mode = to_wgpu_present_mode(requested);
+        let mode = select_present_mode(
+            to_wgpu_present_mode(requested),
+            &self.supported_present_modes,
+        );
         if self.config.present_mode != mode {
             self.config.present_mode = mode;
             self.surface.configure(&self.device, &self.config);
@@ -317,6 +371,23 @@ pub fn select_surface_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFo
         .unwrap_or(wgpu::TextureFormat::Bgra8Unorm)
 }
 
+/// Pick `requested` when supported by the surface, otherwise fall back to `Fifo`.
+pub fn select_present_mode(
+    requested: wgpu::PresentMode,
+    supported: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    if supported.contains(&requested) {
+        requested
+    } else if supported.contains(&wgpu::PresentMode::Fifo) {
+        wgpu::PresentMode::Fifo
+    } else {
+        supported
+            .first()
+            .copied()
+            .unwrap_or(wgpu::PresentMode::Fifo)
+    }
+}
+
 pub fn to_wgpu_present_mode(mode: PresentMode) -> wgpu::PresentMode {
     match mode {
         PresentMode::Fifo => wgpu::PresentMode::Fifo,
@@ -330,5 +401,40 @@ pub fn from_wgpu_present_mode(mode: wgpu::PresentMode) -> PresentMode {
         wgpu::PresentMode::Immediate => PresentMode::Immediate,
         wgpu::PresentMode::Mailbox => PresentMode::Mailbox,
         _ => PresentMode::Fifo,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_present_mode_uses_requested_when_supported() {
+        let supported = [wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox];
+        assert_eq!(
+            select_present_mode(wgpu::PresentMode::Mailbox, &supported),
+            wgpu::PresentMode::Mailbox
+        );
+    }
+
+    #[test]
+    fn select_present_mode_falls_back_to_fifo_when_unsupported() {
+        let supported = [wgpu::PresentMode::Fifo];
+        assert_eq!(
+            select_present_mode(wgpu::PresentMode::Mailbox, &supported),
+            wgpu::PresentMode::Fifo
+        );
+        assert_eq!(
+            select_present_mode(wgpu::PresentMode::Immediate, &supported),
+            wgpu::PresentMode::Fifo
+        );
+    }
+
+    #[test]
+    fn select_present_mode_handles_empty_list() {
+        assert_eq!(
+            select_present_mode(wgpu::PresentMode::Mailbox, &[]),
+            wgpu::PresentMode::Fifo
+        );
     }
 }
