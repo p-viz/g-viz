@@ -112,10 +112,31 @@ struct OverlayState {
     info_time: f32,
     /// Pending preset directory selected via async folder dialog.
     pending_preset_dir: Option<String>,
+    /// Pending FFT sensitivity chosen via keyboard shortcut (`f`).
+    pending_sensitivity: Option<f32>,
     /// Volume indicator popup state.
     last_volume: f32,
     volume_timer: f32,
     volume_anim: f32,
+    /// FFT sensitivity popup state.
+    sensitivity_timer: f32,
+    sensitivity_anim: f32,
+    sensitivity_label: String,
+}
+
+fn next_sensitivity_preset(current: f32) -> (f32, &'static str) {
+    const PRESETS: [(f32, &str); 4] = [
+        (0.1, "Very Low"),
+        (0.5, "Low"),
+        (1.0, "Default"),
+        (2.0, "High"),
+    ];
+    for &(val, label) in &PRESETS {
+        if val > current + 0.05 {
+            return (val, label);
+        }
+    }
+    PRESETS[0]
 }
 
 fn advance_anim(val: &mut f32, target: f32, step: f32) {
@@ -174,10 +195,18 @@ fn seek_to(shared: &Shared, seconds: f64) {
         return;
     }
     let mut engine = shared.audio.lock().expect("audio engine mutex poisoned");
-    if let Err(e) = engine.seek(Duration::from_secs_f64(seconds)) {
-        logger::warning(format!("Seek failed: {e}"));
-    } else if let Ok(mut status) = shared.status.lock() {
-        status.elapsed = seconds;
+    match engine.seek(Duration::from_secs_f64(seconds)) {
+        Ok(_) => {
+            if let Ok(mut status) = shared.status.lock() {
+                status.elapsed = seconds;
+            }
+        }
+        Err(gviz_viz::audio::SeekError::UnsupportedSeek) => {
+            logger::debug("Seek ignored: current audio format does not support seeking");
+        }
+        Err(e) => {
+            logger::warning(format!("Seek failed: {e}"));
+        }
     }
 }
 
@@ -190,7 +219,27 @@ fn handle_key_command(
 ) -> KeyActions {
     use keys::Command;
     match cmd {
-        Command::Quit => KeyActions { quit: true },
+        Command::Quit => KeyActions {
+            quit: true,
+            ..KeyActions::default()
+        },
+        Command::ToggleFullscreen => KeyActions {
+            toggle_fullscreen: true,
+            ..KeyActions::default()
+        },
+        Command::ToggleMute => {
+            let mut engine = shared.audio.lock().expect("audio engine poisoned");
+            let (muted, v) = engine.toggle_mute();
+            if let Ok(mut status) = shared.status.lock() {
+                status.volume = v;
+            }
+            logger::info(format!(
+                "Audio {}: {:.0}%",
+                if muted { "muted" } else { "unmuted" },
+                v * 100.0
+            ));
+            KeyActions::default()
+        }
         Command::PlayPause => {
             let playing = shared.status.lock().map(|s| s.playing).unwrap_or(false);
             let mut engine = shared.audio.lock().expect("audio engine poisoned");
@@ -234,6 +283,21 @@ fn handle_key_command(
                 state.ui_mode = state.ui_mode.next();
                 logger::debug(format!("UI mode: {:?}", state.ui_mode));
             }
+            KeyActions::default()
+        }
+        Command::CycleSensitivity => {
+            let current = shared.settings.lock().map(|s| s.sensitivity).unwrap_or(1.0);
+            let (next_val, label) = next_sensitivity_preset(current);
+            if let Ok(mut settings) = shared.settings.lock() {
+                settings.sensitivity = next_val;
+            }
+            if let Ok(mut state) = overlay.lock() {
+                state.pending_sensitivity = Some(next_val);
+                state.sensitivity_label = format!("FFT Sensitivity: {label} ({next_val:.1}x)");
+                state.sensitivity_timer = 1.5;
+                state.volume_timer = 0.0;
+            }
+            logger::info(format!("FFT Sensitivity set to {label} ({next_val:.1}x)"));
             KeyActions::default()
         }
         Command::NextTrack
@@ -281,9 +345,13 @@ fn main() -> Result<()> {
         settings_anim: 0.0,
         info_time: 0.0,
         pending_preset_dir: None,
+        pending_sensitivity: None,
         last_volume: 1.0,
         volume_timer: 0.0,
         volume_anim: 0.0,
+        sensitivity_timer: 0.0,
+        sensitivity_anim: 0.0,
+        sensitivity_label: String::new(),
     }));
 
     let draw_shared = shared.clone();
@@ -294,6 +362,9 @@ fn main() -> Result<()> {
             let mut state = draw_overlay.lock().expect("overlay mutex poisoned");
             if let Some(dir) = state.pending_preset_dir.take() {
                 actions.preset_dir = Some(dir);
+            }
+            if let Some(sens) = state.pending_sensitivity.take() {
+                actions.sensitivity = Some(sens);
             }
             let status_snapshot = draw_shared
                 .status
@@ -336,6 +407,7 @@ fn main() -> Result<()> {
             if (current_vol - state.last_volume).abs() > 0.001 {
                 state.last_volume = current_vol;
                 state.volume_timer = 1.5;
+                state.sensitivity_timer = 0.0;
             }
             if state.volume_timer > 0.0 {
                 state.volume_timer = (state.volume_timer - delta).max(0.0);
@@ -343,13 +415,25 @@ fn main() -> Result<()> {
             let target_vol = if state.volume_timer > 0.0 { 1.0 } else { 0.0 };
             advance_anim(&mut state.volume_anim, target_vol, delta * 5.0);
 
+            if state.sensitivity_timer > 0.0 {
+                state.sensitivity_timer = (state.sensitivity_timer - delta).max(0.0);
+            }
+            let target_sens = if state.sensitivity_timer > 0.0 {
+                1.0
+            } else {
+                0.0
+            };
+            advance_anim(&mut state.sensitivity_anim, target_sens, delta * 5.0);
+
             // Info bar animates from bottom edge
             if state.info_bar_anim > 0.001 {
                 state.info_time += delta;
                 info_bar::draw_info_bar(ui, &status_snapshot, state.info_time, state.info_bar_anim);
             }
 
-            // Volume indicator pop-up (placed centrally above info-bar, in-line with panel bottom)
+            let palette = gviz_shell::ui::theme_by_id(&config.theme);
+
+            // Volume / FFT Sensitivity indicator pop-up (placed centrally above info-bar)
             if state.volume_anim > 0.001 {
                 let vol_w = disp_w * 0.25;
                 let vol_x = (disp_w - vol_w) * 0.5;
@@ -358,8 +442,21 @@ fn main() -> Result<()> {
                     ui,
                     current_vol,
                     state.volume_anim,
+                    palette,
                     [vol_x, vol_y],
                     [vol_w, inner_h],
+                );
+            } else if state.sensitivity_anim > 0.001 {
+                let pill_w = (disp_w * 0.28).max(260.0);
+                let pill_x = (disp_w - pill_w) * 0.5;
+                let pill_y = panel_top + panel_h - inner_h;
+                draw_status_indicator(
+                    ui,
+                    &state.sensitivity_label,
+                    state.sensitivity_anim,
+                    palette,
+                    [pill_x, pill_y],
+                    [pill_w, inner_h],
                 );
             }
 
@@ -374,6 +471,7 @@ fn main() -> Result<()> {
                     &draw_shared,
                     &draw_overlay,
                     &status_snapshot,
+                    palette,
                     [pos_x, panel_top],
                     [panel_w, panel_h],
                 );
@@ -429,6 +527,7 @@ fn main() -> Result<()> {
             settings.sensitivity = config.sensitivity;
             settings.preset_interval_secs = interval;
             settings.transition_speed = transition_speed.clone();
+            settings.max_render_height = config.max_render_height;
         }
         Ok(VizStage::new(
             device,
@@ -443,6 +542,7 @@ fn main() -> Result<()> {
                 transition_speed,
                 hard_cuts: *HARD_CUTS_OVERRIDE.get().unwrap_or(&config.hard_cuts),
                 glitch_cuts: *GLITCH_CUTS_OVERRIDE.get().unwrap_or(&config.glitch_cuts),
+                max_render_height: config.max_render_height,
             },
             stage_links,
         ))
@@ -530,6 +630,11 @@ fn main() -> Result<()> {
 
     logger::info("g-viz starting");
     let mut app = Application::new(stage_factory, draw_ui)?;
+    if let Ok(img) = image::load_from_memory(gviz_viz::vis::isf_texture::PVIZ_JPG) {
+        let icon = img.resize_exact(128, 128, image::imageops::FilterType::Lanczos3);
+        let rgba = icon.to_rgba8();
+        app.set_window_icon_rgba(rgba.as_raw(), rgba.width(), rgba.height());
+    }
     app.set_on_file_drop(on_drop);
 
     // Keyboard shortcuts (t-viz keymap parity) drive the same command
@@ -572,16 +677,22 @@ fn centered_section_header(ui: &Ui, title: &str) {
     ui.separator();
 }
 
-fn draw_input_button(ui: &Ui, label: &str, is_selected: bool, size: [f32; 2]) -> bool {
+fn draw_input_button(
+    ui: &Ui,
+    label: &str,
+    is_selected: bool,
+    palette: &gviz_shell::ui::ThemePalette,
+    size: [f32; 2],
+) -> bool {
     if is_selected {
-        let _c1 = ui.push_style_color(dear_imgui_rs::StyleColor::Button, [0.85, 0.20, 0.52, 1.00]);
+        let _c1 = ui.push_style_color(dear_imgui_rs::StyleColor::Button, palette.primary);
         let _c2 = ui.push_style_color(
             dear_imgui_rs::StyleColor::ButtonHovered,
-            [0.95, 0.28, 0.62, 1.00],
+            palette.primary_hovered,
         );
         let _c3 = ui.push_style_color(
             dear_imgui_rs::StyleColor::ButtonActive,
-            [0.75, 0.15, 0.45, 1.00],
+            palette.primary_active,
         );
         ui.button_with_size(label, size)
     } else {
@@ -603,11 +714,24 @@ fn draw_input_button(ui: &Ui, label: &str, is_selected: bool, size: [f32; 2]) ->
 // Volume Indicator Pop-up (matching info-bar styling and height)
 // ---------------------------------------------------------------------------
 
-fn draw_volume_indicator(ui: &Ui, volume: f32, anim_progress: f32, pos: [f32; 2], size: [f32; 2]) {
+fn draw_volume_indicator(
+    ui: &Ui,
+    volume: f32,
+    anim_progress: f32,
+    palette: &gviz_shell::ui::ThemePalette,
+    pos: [f32; 2],
+    size: [f32; 2],
+) {
     if anim_progress <= 0.001 {
         return;
     }
     let eased = ease_out_cubic(anim_progress);
+    let accent = [
+        palette.secondary[0],
+        palette.secondary[1],
+        palette.secondary[2],
+        eased,
+    ];
 
     ui.window("##volume_indicator")
         .flags(
@@ -640,11 +764,11 @@ fn draw_volume_indicator(ui: &Ui, volume: f32, anim_progress: f32, pos: [f32; 2]
             ui.set_cursor_pos([left_x, y]);
             ui.text_colored([0.70, 0.70, 0.72, eased], left_label);
 
-            // Draw Percentage on the right in neon sunset yellow
+            // Draw Percentage on the right in theme secondary accent
             ui.set_cursor_pos([right_x, y]);
-            ui.text_colored([1.00, 0.82, 0.20, eased], &pct_text);
+            ui.text_colored(accent, &pct_text);
 
-            // Draw horizontal progress bar in the middle with neon sunset yellow fill
+            // Draw horizontal progress bar in the middle with theme secondary fill
             let bar_left = left_x + label_w + sp_px * 2.0;
             let bar_right = right_x - sp_px * 2.0;
             let bar_w = (bar_right - bar_left).max(10.0);
@@ -652,18 +776,61 @@ fn draw_volume_indicator(ui: &Ui, volume: f32, anim_progress: f32, pos: [f32; 2]
             let bar_y = y + (ui.text_line_height() - bar_h) * 0.5;
 
             ui.set_cursor_pos([bar_left, bar_y]);
-            let _c1 = ui.push_style_color(
-                dear_imgui_rs::StyleColor::PlotHistogram,
-                [1.00, 0.82, 0.20, eased],
-            );
+            let _c1 = ui.push_style_color(dear_imgui_rs::StyleColor::PlotHistogram, accent);
             let _c2 = ui.push_style_color(
                 dear_imgui_rs::StyleColor::FrameBg,
-                [0.14, 0.16, 0.20, 0.85 * eased],
+                [
+                    palette.frame_bg[0],
+                    palette.frame_bg[1],
+                    palette.frame_bg[2],
+                    0.85 * eased,
+                ],
             );
             ui.progress_bar(volume.clamp(0.0, 1.0))
                 .size([bar_w, bar_h])
                 .overlay_text("")
                 .build();
+        });
+}
+
+fn draw_status_indicator(
+    ui: &Ui,
+    text: &str,
+    anim_progress: f32,
+    palette: &gviz_shell::ui::ThemePalette,
+    pos: [f32; 2],
+    size: [f32; 2],
+) {
+    if anim_progress <= 0.001 || text.is_empty() {
+        return;
+    }
+    let eased = ease_out_cubic(anim_progress);
+    let accent = [
+        palette.secondary[0],
+        palette.secondary[1],
+        palette.secondary[2],
+        eased,
+    ];
+
+    ui.window("##status_indicator")
+        .flags(
+            WindowFlags::NO_DECORATION
+                | WindowFlags::NO_MOVE
+                | WindowFlags::NO_SAVED_SETTINGS
+                | WindowFlags::NO_FOCUS_ON_APPEARING
+                | WindowFlags::NO_NAV
+                | WindowFlags::NO_MOUSE_INPUTS,
+        )
+        .position(pos, Condition::Always)
+        .size(size, Condition::Always)
+        .bg_alpha(0.65 * eased)
+        .build(|| {
+            let [w, _h] = ui.content_region_avail();
+            let text_w = ui.calc_text_size(text)[0];
+            let start = ui.cursor_start_pos();
+            let x = start[0] + ((w - text_w) * 0.5).max(0.0);
+            ui.set_cursor_pos([x, start[1]]);
+            ui.text_colored(accent, text);
         });
 }
 
@@ -676,6 +843,7 @@ fn draw_media_presets_window(
     shared: &Shared,
     overlay: &Arc<Mutex<OverlayState>>,
     status: &PlaybackStatus,
+    palette: &gviz_shell::ui::ThemePalette,
     pos: [f32; 2],
     size: [f32; 2],
 ) {
@@ -704,7 +872,8 @@ fn draw_media_presets_window(
 
             let btn_w3 = ((avail_w - spacing * 2.0) / 3.0).floor();
 
-            if draw_input_button(ui, "Media##input", is_media, [btn_w3, 0.0]) && !is_media {
+            if draw_input_button(ui, "Media##input", is_media, palette, [btn_w3, 0.0]) && !is_media
+            {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 engine.stop();
                 if let Ok(mut status_lock) = shared.status.lock() {
@@ -720,7 +889,8 @@ fn draw_media_presets_window(
                 logger::info("Switched input to Media");
             }
             ui.same_line();
-            if draw_input_button(ui, "Loopback##input", is_loopback, [btn_w3, 0.0]) && !is_loopback
+            if draw_input_button(ui, "Loopback##input", is_loopback, palette, [btn_w3, 0.0])
+                && !is_loopback
             {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 match engine.start_loopback() {
@@ -754,7 +924,7 @@ fn draw_media_presets_window(
                 }
             }
             ui.same_line();
-            if draw_input_button(ui, "Mic##input", is_mic, [btn_w3, 0.0]) && !is_mic {
+            if draw_input_button(ui, "Mic##input", is_mic, palette, [btn_w3, 0.0]) && !is_mic {
                 let mut engine = shared.audio.lock().expect("audio engine poisoned");
                 match engine.start_mic_input() {
                     Ok(()) => {
@@ -935,11 +1105,25 @@ fn draw_media_presets_window(
                     }
                 }
 
-                // Queue browser if non-empty
+                // Queue browser if non-empty — auto-expands with panel height
+                // while reserving comfortable room for the Presets section below.
                 if !status.playlist.is_empty() {
                     centered_text(ui, format!("Queue ({} tracks)", status.playlist.len()));
+                    let avail_y = ui.content_region_avail()[1];
+                    let frame_h = ui.frame_height_with_spacing();
+                    let text_h = ui.text_line_height_with_spacing();
+                    let err_h = if status.last_error.is_some() {
+                        text_h * 3.0
+                    } else {
+                        0.0
+                    };
+                    // Fixed chrome of the Presets section below:
+                    // spacing + header + Open row + Active text + Prev/Next + Advance/Shuffle + error.
+                    let presets_chrome = frame_h * 4.5 + text_h * 3.0 + err_h;
+                    let shared_list_h = (avail_y - presets_chrome).max(180.0);
+                    let queue_h = (shared_list_h * 0.45).max(90.0);
                     ui.list_box_config("##queue")
-                        .size([0.0, 90.0])
+                        .size([0.0, queue_h])
                         .build(ui, || {
                             for (i, track) in status.playlist.iter().enumerate() {
                                 let label = format!(
@@ -1033,9 +1217,16 @@ fn draw_media_presets_window(
                 commands.preset_dir += 1;
             }
 
-            // Preset browser list box (5 items matching media queue: 90.0 height)
+            // Preset browser list box — auto-expands to fill remaining panel height.
+            let footer_h = ui.frame_height_with_spacing()
+                + if status.last_error.is_some() {
+                    ui.text_line_height_with_spacing() * 3.0
+                } else {
+                    0.0
+                };
+            let presets_h = (ui.content_region_avail()[1] - footer_h).max(90.0);
             ui.list_box_config("##presets")
-                .size([0.0, 90.0])
+                .size([0.0, presets_h])
                 .build(ui, || {
                     for (i, name) in status.preset_names.iter().enumerate() {
                         let clicked = ui
@@ -1141,14 +1332,23 @@ fn draw_settings_window(
                 }
             }
 
-            if ui.button_with_size(format!("Beat Cuts: {}", status.beat_cuts), [btn_w2, 0.0])
-                && let Ok(mut c) = shared.commands.lock()
-            {
-                c.beat_mode_set = Some(match status.beat_cuts {
-                    "Hard" => gviz_viz::engine::BeatCutMode::GlitchCut,
-                    "Glitch" => gviz_viz::engine::BeatCutMode::Off,
-                    _ => gviz_viz::engine::BeatCutMode::HardCut,
-                });
+            let hard_cuts_on = status.beat_cuts != "Off";
+            let hard_label = if hard_cuts_on {
+                "Hard Cuts: On"
+            } else {
+                "Hard Cuts: Off"
+            };
+            if ui.button_with_size(hard_label, [btn_w2, 0.0]) {
+                let next_on = !hard_cuts_on;
+                if let Ok(mut c) = shared.commands.lock() {
+                    c.beat_mode_set = Some(if next_on {
+                        gviz_viz::engine::BeatCutMode::HardCut
+                    } else {
+                        gviz_viz::engine::BeatCutMode::Off
+                    });
+                }
+                actions.hard_cuts = Some(next_on);
+                actions.glitch_cuts = Some(false);
             }
             ui.same_line();
             let dev_label = if status.dev_mode_active {
@@ -1205,19 +1405,67 @@ fn draw_settings_window(
                 centered_text(ui, format!("Display refresh: {refresh_hz:.1} Hz"));
             }
 
+            centered_text(ui, "Render Resolution");
+            const RES_ITEMS: [(&str, u32); 4] = [
+                ("Native", 0),
+                ("1440p", 1440),
+                ("1080p", 1080),
+                ("720p", 720),
+            ];
+            let mut res_selected = RES_ITEMS
+                .iter()
+                .position(|(_, h)| *h == config.max_render_height)
+                .unwrap_or(0);
+            ui.set_next_item_width(-1.0);
+            if ui.combo(
+                "##render_res",
+                &mut res_selected,
+                &RES_ITEMS,
+                |item: &(&str, u32)| std::borrow::Cow::from(item.0),
+            ) {
+                let cap = RES_ITEMS[res_selected].1;
+                actions.max_render_height = Some(cap);
+                if let Ok(mut settings) = shared.settings.lock() {
+                    settings.max_render_height = cap;
+                }
+                logger::info(format!(
+                    "Render resolution cap set to {}",
+                    RES_ITEMS[res_selected].0
+                ));
+            }
+
+            centered_text(ui, "Theme");
+            let themes = gviz_shell::ui::THEMES;
+            let mut theme_selected = themes
+                .iter()
+                .position(|t| t.id.eq_ignore_ascii_case(&config.theme))
+                .unwrap_or(0);
+            ui.set_next_item_width(-1.0);
+            if ui.combo(
+                "##ui_theme",
+                &mut theme_selected,
+                themes,
+                |item: &gviz_shell::ui::ThemePalette| std::borrow::Cow::from(item.label),
+            ) {
+                let picked = themes[theme_selected];
+                actions.theme = Some(picked.id.to_string());
+                logger::info(format!("UI theme set to {}", picked.label));
+            }
+
             ui.spacing();
             // ---- Audio & Analysis -------------------------------------
             centered_section_header(ui, "Audio & Analysis");
 
             centered_text(ui, "FFT Sensitivity");
-            let mut sensitivity = config.sensitivity;
+            let mut sensitivity = config.sensitivity.clamp(0.0, 2.0);
             ui.set_next_item_width(-1.0);
-            ui.slider_f32("##fft_sensitivity", &mut sensitivity, 0.1, 3.0);
-            if ui.is_item_deactivated_after_edit() {
+            if ui.slider_f32("##fft_sensitivity", &mut sensitivity, 0.0, 2.0) {
                 actions.sensitivity = Some(sensitivity);
                 if let Ok(mut settings) = shared.settings.lock() {
                     settings.sensitivity = sensitivity;
                 }
+            }
+            if ui.is_item_deactivated_after_edit() {
                 logger::info(format!("Sensitivity set to {sensitivity:.2}"));
             }
 

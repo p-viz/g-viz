@@ -1,4 +1,4 @@
-static PVIZ_JPG: &[u8] = include_bytes!("../../assets/textures/pviz.jpg");
+pub const PVIZ_JPG: &[u8] = include_bytes!("../../assets/pviz.jpg");
 
 use crate::vis::shadertoy_textures::flip_rows_rgba;
 

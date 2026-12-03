@@ -10,7 +10,7 @@ pub mod render_graph;
 pub mod texture;
 pub mod uniform;
 
-pub use pipeline::{create_linear_sampler, create_transition_pipeline};
+pub use pipeline::{create_blit_pipeline, create_linear_sampler, create_transition_pipeline};
 pub use render_graph::{
     CompositeGridDraw, FullscreenQuadDraw, NodeInput, PassLoadOp, RenderGraph, RenderGraphDraw,
     RenderGraphNode,

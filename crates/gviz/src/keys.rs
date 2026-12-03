@@ -3,20 +3,18 @@
 //! the UI buttons/widgets and this keyboard set.
 //!
 //! Mapping (lowercase = audio/quit/info, uppercase = presets, as in t-viz):
-//! - `p` → play/pause
-//! - `-` → volume down
-//! - `=` / `+` → volume up
+//! - `Space` / `p` → play/pause
+//! - `-` → volume down            `=` / `+` → volume up
+//! - `m` → mute/unmute
 //! - `s` → audio shuffle          `r` → audio repeat
 //! - `n` → next track             `b` → previous track
 //! - `[` → seek backward 5 s      `]` → seek forward 5 s
-//! - `i` → toggle info bar         `q` / `Ctrl-C` → quit
-//! - `S` → preset shuffle          `R` → preset advance-mode cycle
+//! - `i` → toggle info bar        `f` → cycle FFT sensitivity
+//! - `F` / `F11` → toggle fullscreen
+//! - `q` / `Ctrl-C` → quit
+//! - `S` → preset shuffle         `R` → preset advance-mode cycle
 //!   (t-viz's preset lock maps onto g-viz's Off/Sequential/Shuffle cycle)
 //! - `{` → previous preset        `}` → next preset
-//!
-//! Deliberate deviation: t-viz also maps Left/Right arrows to seek ("keeping
-//! for now but expect to remove" per its own notes). In a GUI those keys drive
-//! widget/list navigation, so they are not mapped here.
 //!
 //! "Plain" mirrors crossterm's `KeyModifiers::NONE`: no Shift/Ctrl/Alt/GUI.
 //! NumLock/CapsLock state is ignored, unlike a raw `Mod::NOMOD` equality test.
@@ -43,6 +41,9 @@ pub enum Command {
     PreviousTrack,
     VolumeUp,
     VolumeDown,
+    ToggleMute,
+    ToggleFullscreen,
+    CycleSensitivity,
     ToggleInfo,
     ToggleShuffle,
     ToggleRepeat,
@@ -83,9 +84,15 @@ pub fn map_key(code: Keycode, mods: Mod) -> Option<Command> {
         Keycode::Q if plain(mods) => Some(Command::Quit),
         Keycode::C if mods.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) => Some(Command::Quit),
         // Audio transport + modes.
-        Keycode::P if plain(mods) => Some(Command::PlayPause),
-        Keycode::Minus | Keycode::KpMinus => Some(Command::VolumeDown),
-        Keycode::Equals | Keycode::Plus | Keycode::KpPlus => Some(Command::VolumeUp),
+        Keycode::Space | Keycode::P if plain(mods) => Some(Command::PlayPause),
+        Keycode::Minus | Keycode::KpMinus if plain_or_shift(mods) => Some(Command::VolumeDown),
+        Keycode::Equals | Keycode::Plus | Keycode::KpPlus if plain_or_shift(mods) => {
+            Some(Command::VolumeUp)
+        }
+        Keycode::M if plain(mods) => Some(Command::ToggleMute),
+        Keycode::F if plain(mods) => Some(Command::CycleSensitivity),
+        Keycode::F11 if plain(mods) => Some(Command::ToggleFullscreen),
+        Keycode::F if plain_or_shift(mods) => Some(Command::ToggleFullscreen),
         Keycode::S if plain(mods) => Some(Command::ToggleShuffle),
         Keycode::R if plain(mods) => Some(Command::ToggleRepeat),
         Keycode::N if plain(mods) => Some(Command::NextTrack),
@@ -93,12 +100,12 @@ pub fn map_key(code: Keycode, mods: Mod) -> Option<Command> {
         Keycode::LeftBracket if plain(mods) => Some(Command::SeekBackward),
         Keycode::RightBracket if plain(mods) => Some(Command::SeekForward),
         Keycode::I if plain_or_shift(mods) => Some(Command::ToggleInfo),
-        // Preset controls match regardless of remaining modifiers (t-viz
-        // parity: WSL2-style keyboards may deliver odd modifier combos).
-        Keycode::R => Some(Command::PresetModeCycle),
-        Keycode::S => Some(Command::PresetShuffle),
-        Keycode::LeftBrace => Some(Command::PresetPrev),
-        Keycode::RightBrace => Some(Command::PresetNext),
+        // Shifted preset controls — block Ctrl/Alt/GUI combos so system/app
+        // shortcuts like Ctrl+R don't accidentally fire preset commands.
+        Keycode::R if plain_or_shift(mods) => Some(Command::PresetModeCycle),
+        Keycode::S if plain_or_shift(mods) => Some(Command::PresetShuffle),
+        Keycode::LeftBrace if plain_or_shift(mods) => Some(Command::PresetPrev),
+        Keycode::RightBrace if plain_or_shift(mods) => Some(Command::PresetNext),
         _ => None,
     }
 }
@@ -114,7 +121,12 @@ mod tests {
 
     #[test]
     fn audio_keys_plain() {
+        assert_eq!(map_key(Keycode::Space, NONE), Some(Command::PlayPause));
         assert_eq!(map_key(Keycode::P, NONE), Some(Command::PlayPause));
+        assert_eq!(map_key(Keycode::M, NONE), Some(Command::ToggleMute));
+        assert_eq!(map_key(Keycode::F, NONE), Some(Command::CycleSensitivity));
+        assert_eq!(map_key(Keycode::F, SHIFT), Some(Command::ToggleFullscreen));
+        assert_eq!(map_key(Keycode::F11, NONE), Some(Command::ToggleFullscreen));
         assert_eq!(map_key(Keycode::S, NONE), Some(Command::ToggleShuffle));
         assert_eq!(map_key(Keycode::R, NONE), Some(Command::ToggleRepeat));
         assert_eq!(map_key(Keycode::N, NONE), Some(Command::NextTrack));
@@ -154,10 +166,11 @@ mod tests {
     }
 
     #[test]
-    fn preset_keys_match_regardless_of_modifier() {
+    fn preset_keys_require_shift_not_ctrl() {
         assert_eq!(map_key(Keycode::S, SHIFT), Some(Command::PresetShuffle));
         assert_eq!(map_key(Keycode::R, SHIFT), Some(Command::PresetModeCycle));
-        assert_eq!(map_key(Keycode::R, CTRL), Some(Command::PresetModeCycle));
+        assert_eq!(map_key(Keycode::R, CTRL), None);
+        assert_eq!(map_key(Keycode::S, CTRL), None);
         assert_eq!(
             map_key(Keycode::LeftBrace, SHIFT),
             Some(Command::PresetPrev)
@@ -187,7 +200,6 @@ mod tests {
         assert_eq!(map_key(Keycode::Left, NONE), None);
         assert_eq!(map_key(Keycode::Right, NONE), None);
         assert_eq!(map_key(Keycode::Z, NONE), None);
-        assert_eq!(map_key(Keycode::Space, NONE), None);
         assert_eq!(map_key(Keycode::Return, NONE), None);
     }
 

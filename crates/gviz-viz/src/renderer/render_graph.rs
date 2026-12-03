@@ -54,12 +54,22 @@ pub struct RenderGraphNode {
     pub draw_call: Box<dyn RenderGraphDraw>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetSpec {
+    pub width: u32,
+    pub height: u32,
+    pub format: wgpu::TextureFormat,
+}
+
 #[derive(Default)]
 pub struct RenderGraph {
     pub nodes: Vec<RenderGraphNode>,
     pub execution_order: Vec<usize>,
     pub textures: HashMap<String, wgpu::Texture>,
     pub texture_views: HashMap<String, wgpu::TextureView>,
+
+    // Optional per-target size/format overrides (e.g., 1x1 Rgba32Float ISF state buffers).
+    pub target_specs: HashMap<String, TargetSpec>,
 
     // For feedback textures: tuple of (texture_a, texture_b)
     pub feedback_textures: HashMap<String, (wgpu::Texture, wgpu::Texture)>,
@@ -74,6 +84,25 @@ impl RenderGraph {
 
     pub fn add_node(&mut self, node: RenderGraphNode) {
         self.nodes.push(node);
+    }
+
+    /// Override the allocated dimensions and pixel format of a named
+    /// intermediate or feedback target texture.
+    pub fn set_target_spec(
+        &mut self,
+        name: impl Into<String>,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) {
+        self.target_specs.insert(
+            name.into(),
+            TargetSpec {
+                width: width.max(1),
+                height: height.max(1),
+                format,
+            },
+        );
     }
 
     /// Compile the graph: schedule nodes in topological order and allocate intermediate textures.
@@ -105,19 +134,25 @@ impl RenderGraph {
 
         // 3. Allocate textures
         for name in intermediate_outputs {
+            let (tex_w, tex_h, tex_fmt) = self
+                .target_specs
+                .get(&name)
+                .map(|s| (s.width, s.height, s.format))
+                .unwrap_or((config.width, config.height, config.texture_format));
+
             if feedback_targets.contains(&name) {
                 // Allocate two textures for feedback ping-pong
                 let tex_a = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(&format!("RG Feedback Tex A: {}", name)),
                     size: wgpu::Extent3d {
-                        width: config.width,
-                        height: config.height,
+                        width: tex_w,
+                        height: tex_h,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: config.texture_format,
+                    format: tex_fmt,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC,
@@ -126,14 +161,14 @@ impl RenderGraph {
                 let tex_b = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(&format!("RG Feedback Tex B: {}", name)),
                     size: wgpu::Extent3d {
-                        width: config.width,
-                        height: config.height,
+                        width: tex_w,
+                        height: tex_h,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: config.texture_format,
+                    format: tex_fmt,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC,
@@ -151,14 +186,14 @@ impl RenderGraph {
                 let tex = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(&format!("RG Intermediate Tex: {}", name)),
                     size: wgpu::Extent3d {
-                        width: config.width,
-                        height: config.height,
+                        width: tex_w,
+                        height: tex_h,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: config.texture_format,
+                    format: tex_fmt,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC,

@@ -14,8 +14,8 @@ use crate::engine::state::TransientState;
 use crate::engine::state::{PlaylistState, PresetRepeatMode, PresetState, RepeatMode};
 use crate::fft::features::AudioFeatures;
 use crate::renderer::{
-    AudioTexture, RenderConfig, RenderTexture, create_audio_texture, create_linear_sampler,
-    create_render_texture, create_transition_pipeline,
+    AudioTexture, RenderConfig, RenderTexture, create_audio_texture, create_blit_pipeline,
+    create_linear_sampler, create_render_texture, create_transition_pipeline,
 };
 use crate::shaders::ShaderFormat;
 use crate::shaders::loader::discover_shaders_with_check;
@@ -137,6 +137,8 @@ pub struct VizConfig {
     pub transition_speed: crate::renderer::TransitionSpeed,
     pub hard_cuts: bool,
     pub glitch_cuts: bool,
+    /// Maximum internal render height in pixels (0 = Native).
+    pub max_render_height: u32,
 }
 
 /// Crossfade state between two presets (ported from t-viz GpuRenderer).
@@ -265,6 +267,8 @@ pub struct StageSettings {
     pub preset_interval_secs: u64,
     /// Crossfade duration selection for preset switches.
     pub transition_speed: crate::renderer::TransitionSpeed,
+    /// Maximum internal render height in pixels (0 = Native).
+    pub max_render_height: u32,
 }
 
 impl Default for StageSettings {
@@ -273,6 +277,7 @@ impl Default for StageSettings {
             sensitivity: 1.0,
             preset_interval_secs: 15,
             transition_speed: crate::renderer::TransitionSpeed::Random,
+            max_render_height: 720,
         }
     }
 }
@@ -295,8 +300,13 @@ pub struct VizStage {
     device: Arc<wgpu::Device>,
     queue: wgpu::Queue,
     format: wgpu::TextureFormat,
+    /// Actual swapchain window dimensions in physical pixels.
+    window_width: u32,
+    window_height: u32,
+    /// Effective offscreen render target dimensions (possibly capped by `max_render_height`).
     width: u32,
     height: u32,
+    max_render_height: u32,
     time: f32,
     last_delta: f32,
     analyzer: AudioAnalyzer,
@@ -336,6 +346,8 @@ pub struct VizStage {
     transition_speed: crate::renderer::TransitionSpeed,
     transition_pipeline: wgpu::RenderPipeline,
     transition_bgl: wgpu::BindGroupLayout,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     transition: Option<TransitionState>,
     glitch_effect: Option<Box<dyn VisualEffect>>,
@@ -352,6 +364,18 @@ struct PendingTransition {
 }
 
 impl VizStage {
+    /// Compute aspect-preserving internal render dimensions capped at `max_h` (0 = native).
+    pub fn capped_render_size(win_w: u32, win_h: u32, max_h: u32) -> (u32, u32) {
+        let w = win_w.max(1);
+        let h = win_h.max(1);
+        if max_h == 0 || h <= max_h {
+            (w, h)
+        } else {
+            let scale = max_h as f64 / h as f64;
+            (((w as f64 * scale).round() as u32).max(1), max_h.max(1))
+        }
+    }
+
     /// Build the stage against the shell's swapchain format and size.
     pub fn new(
         device: wgpu::Device,
@@ -365,9 +389,14 @@ impl VizStage {
         let preset_dir = cfg.preset_dir.clone();
         let dev_mode = cfg.dev_mode;
         let device = Arc::new(device);
+        let window_width = size.0.max(1);
+        let window_height = size.1.max(1);
+        let max_render_height = cfg.max_render_height;
+        let (render_w, render_h) =
+            Self::capped_render_size(window_width, window_height, max_render_height);
         let render_config = RenderConfig {
-            width: size.0.max(1),
-            height: size.1.max(1),
+            width: render_w,
+            height: render_h,
             grid_width: 16,
             grid_height: 16,
             texture_format: format,
@@ -385,9 +414,10 @@ impl VizStage {
         let audio_texture_isf_fft = create_audio_texture(&device);
         let audio_texture_isf_wave = create_audio_texture(&device);
 
-        // Transition infrastructure + glitch-cut overlay effect.
+        // Transition & blit infrastructure + glitch-cut overlay effect.
         let sampler = create_linear_sampler(&device);
         let (transition_pipeline, transition_bgl) = create_transition_pipeline(&device, format);
+        let (blit_pipeline, blit_bgl) = create_blit_pipeline(&device, format);
         let glitch_effect = if cfg.glitch_cuts {
             let mut g = crate::vis::glitch::GlitchCutEffect::new();
             g.init(&device, &render_config);
@@ -449,8 +479,11 @@ impl VizStage {
             device,
             queue,
             format,
-            width: size.0.max(1),
-            height: size.1.max(1),
+            window_width,
+            window_height,
+            width: render_w,
+            height: render_h,
+            max_render_height,
             time: 0.0,
             last_delta: 0.016,
             analyzer: AudioAnalyzer::new(sensitivity),
@@ -481,6 +514,8 @@ impl VizStage {
             transition_speed: cfg.transition_speed.clone(),
             transition_pipeline,
             transition_bgl,
+            blit_pipeline,
+            blit_bgl,
             sampler,
             transition: None,
             glitch_effect,
@@ -720,6 +755,7 @@ impl VizStage {
     }
 
     fn sync_settings(&mut self) {
+        let mut new_max_height = None;
         if let Ok(settings) = self.links.settings.lock() {
             self.analyzer.sensitivity = settings.sensitivity;
             self.transition_speed = settings.transition_speed.clone();
@@ -731,6 +767,17 @@ impl VizStage {
                     "Preset auto-advance interval set to {}s",
                     settings.preset_interval_secs
                 ));
+            }
+            if settings.max_render_height != self.max_render_height {
+                new_max_height = Some(settings.max_render_height);
+            }
+        }
+        if let Some(cap) = new_max_height {
+            self.max_render_height = cap;
+            let (new_w, new_h) =
+                Self::capped_render_size(self.window_width, self.window_height, cap);
+            if new_w != self.width || new_h != self.height {
+                self.rebuild_render_targets(new_w, new_h);
             }
         }
     }
@@ -811,8 +858,8 @@ impl VizStage {
     fn add_presets(&mut self, paths: Vec<PathBuf>) {
         let mut first_added: Option<usize> = None;
         for path in paths {
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
+            let content = match std::fs::read(&path) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(e) => {
                     gviz_shell::logger::warning(format!("Skipping {}: {e}", path.display()));
                     continue;
@@ -1289,17 +1336,23 @@ impl VizStage {
             }
         }
 
-        // Beat-detection cuts.
-        if self.beat_cuts.mode != BeatCutMode::Off
-            && let Some((preset, mode)) = self.beat_cuts.tick(
+        // Beat-detection cuts (disabled while preset lock / auto-advance Off is active).
+        if playing
+            && self.beat_cuts.mode != BeatCutMode::Off
+            && self.preset_state.preset_repeat_mode != PresetRepeatMode::Off
+        {
+            if let Some((preset, mode)) = self.beat_cuts.tick(
                 Duration::from_secs_f32(delta),
                 is_beat,
                 self.preset_state.total_presets,
-            )
-        {
-            gviz_shell::logger::info(format!("{mode:?} to preset {preset}"));
-            self.switch_preset_to(preset, false);
-            self.prefetch_neighbors();
+            ) {
+                gviz_shell::logger::info(format!("{mode:?} to preset {preset}"));
+                self.switch_preset_to(preset, false);
+                self.prefetch_neighbors();
+            }
+        } else if self.preset_state.preset_repeat_mode == PresetRepeatMode::Off {
+            self.beat_cuts.glitch_timer = None;
+            self.beat_cuts.pending_preset = None;
         }
 
         // Track-end auto-advance / pause. Gated on `playing` so a latched
@@ -1366,7 +1419,7 @@ impl Stage for VizStage {
         self.time += delta;
         self.last_delta = delta;
         self.frame_count += 1;
-        if self.frame_count % 300 == 1 {
+        if self.frame_count % 3600 == 1 {
             gviz_shell::logger::debug(format!(
                 "VizStage: frame {} dt={:.6} t={:.3} accum={:.2}",
                 self.frame_count, delta, self.time, self.auto_switch_accum
@@ -1827,21 +1880,74 @@ impl Stage for VizStage {
             }
         }
 
-        // ---- Composite: same-format, same-size copy into the swapchain.
-        encoder.copy_texture_to_texture(
-            self.scene_target.texture.as_image_copy(),
-            swapchain_target.as_image_copy(),
-            wgpu::Extent3d {
-                width: self.width.min(swapchain_target.width()),
-                height: self.height.min(swapchain_target.height()),
-                depth_or_array_layers: 1,
-            },
-        );
+        // ---- Composite into the swapchain: fast GPU copy at native size,
+        // or bilinear fullscreen blit when a render resolution cap is active.
+        if self.width == swapchain_target.width() && self.height == swapchain_target.height() {
+            encoder.copy_texture_to_texture(
+                self.scene_target.texture.as_image_copy(),
+                swapchain_target.as_image_copy(),
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        } else {
+            let swap_view = swapchain_target.create_view(&wgpu::TextureViewDescriptor::default());
+            let blit_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Blit Bind Group"),
+                layout: &self.blit_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&self.scene_target.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gviz-blit-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &swap_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&self.blit_pipeline);
+            rpass.set_bind_group(0, &blit_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
 
         true
     }
 
     fn resize(&mut self, width: u32, height: u32) {
+        self.window_width = width.max(1);
+        self.window_height = height.max(1);
+        let (new_w, new_h) = Self::capped_render_size(
+            self.window_width,
+            self.window_height,
+            self.max_render_height,
+        );
+        if new_w != self.width || new_h != self.height {
+            self.rebuild_render_targets(new_w, new_h);
+        }
+    }
+}
+
+impl VizStage {
+    fn rebuild_render_targets(&mut self, width: u32, height: u32) {
         self.width = width.max(1);
         self.height = height.max(1);
 
@@ -1866,9 +1972,9 @@ impl Stage for VizStage {
         self.apply_activation(active);
         self.prefetch_neighbors();
         self.last_error_logged = None;
-        gviz_shell::logger::debug(format!(
-            "VizStage: resized to {}x{} (kept preset {active})",
-            self.width, self.height
+        gviz_shell::logger::info(format!(
+            "VizStage: render target {}x{} (window {}x{}, cap={}p, kept preset {active})",
+            self.width, self.height, self.window_width, self.window_height, self.max_render_height
         ));
     }
 }

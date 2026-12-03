@@ -221,6 +221,7 @@ impl VisualEffect for WgslEffect {
             0,
             cast_slice(&[self.uniforms]),
         );
+        self.uniforms.frame = self.uniforms.frame.wrapping_add(1);
         queue.write_buffer(
             self.storage_buffer
                 .as_ref()

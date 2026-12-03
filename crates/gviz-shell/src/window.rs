@@ -37,6 +37,26 @@ pub fn create_window(
         .build()
 }
 
+/// Set the SDL3 window icon from packed 8-bit RGBA pixel data (`width * height * 4` bytes).
+pub fn set_window_icon_rgba(window: &mut Window, rgba: &[u8], width: u32, height: u32) {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return;
+    }
+    let mut owned = rgba[..expected].to_vec();
+    if let Ok(surface) = sdl3::surface::Surface::from_data(
+        &mut owned,
+        width,
+        height,
+        width * 4,
+        sdl3::pixels::PixelFormat::RGBA32,
+    ) {
+        window.set_icon(surface);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

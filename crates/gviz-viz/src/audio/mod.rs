@@ -30,6 +30,8 @@ pub struct AudioEngine {
     _dummy_fft_prod: Arc<Mutex<HeapProd<f32>>>,
     dummy_fft_cons: Option<HeapCons<f32>>,
     volume: f32,
+    muted: bool,
+    pre_mute_volume: f32,
 }
 
 impl AudioEngine {
@@ -46,6 +48,8 @@ impl AudioEngine {
             _dummy_fft_prod: Arc::new(Mutex::new(dummy_fft_prod)),
             dummy_fft_cons: Some(dummy_fft_cons),
             volume: 1.0,
+            muted: false,
+            pre_mute_volume: 1.0,
         }
     }
 
@@ -282,9 +286,41 @@ impl AudioEngine {
     /// Set volume level (clamped to 0.0 ..= 1.0).
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
+        if self.volume > 0.0 {
+            self.muted = false;
+            self.pre_mute_volume = self.volume;
+        }
         if let Some(ref mut player) = self.player {
             player.set_volume(self.volume);
         }
+    }
+
+    /// Return whether audio output is currently muted.
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// Toggle mute state. Returns `(is_muted, current_volume)`.
+    pub fn toggle_mute(&mut self) -> (bool, f32) {
+        if self.muted {
+            self.muted = false;
+            let restore = if self.pre_mute_volume > 0.0 {
+                self.pre_mute_volume
+            } else {
+                1.0
+            };
+            self.volume = restore;
+        } else {
+            if self.volume > 0.0 {
+                self.pre_mute_volume = self.volume;
+            }
+            self.muted = true;
+            self.volume = 0.0;
+        }
+        if let Some(ref mut player) = self.player {
+            player.set_volume(self.volume);
+        }
+        (self.muted, self.volume)
     }
 
     /// Increase volume by `VOLUME_STEP` (0.05). Returns new volume.

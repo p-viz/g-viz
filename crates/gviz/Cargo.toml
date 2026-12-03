@@ -7,13 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "gviz"
+name = "g-viz"
 path = "src/main.rs"
 
 [dependencies]
 # Shell + visualization core
 gviz-shell = { workspace = true }
 gviz-viz = { workspace = true }
+
+# Embedded window icon decoding (reuses gviz-viz's embedded pviz.jpg)
+image = { workspace = true }
 
 # Dear ImGui (Ui type for the overlay closure)
 dear-imgui-rs = { workspace = true }

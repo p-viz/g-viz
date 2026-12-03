@@ -984,19 +984,20 @@ dependencies = [
 
 [[package]]
 name = "gviz"
-version = "0.1.0"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "dear-imgui-rs",
  "gviz-shell",
  "gviz-viz",
+ "image",
  "rfd",
  "sdl3",
 ]
 
 [[package]]
 name = "gviz-shell"
-version = "0.1.0"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "dear-imgui-rs",
@@ -1012,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "gviz-viz"
-version = "0.1.0"
+version = "0.8.5"
 dependencies = [
  "audioadapter-buffers",
  "bytemuck",
@@ -1335,9 +1336,9 @@ dependencies = [
 
 [[package]]
 name = "l-viz"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a182da4b75586ea87f2e20146800a88ed54b16e66db99563530e3f2730c94c9"
+checksum = "e5af32daba8eb4760903b42edddd6f6f94bbf518d098cb592bedb558498c9267"
 dependencies = [
  "l-viz-glsl-frontend",
  "l-viz-glsl-to-wgsl",
@@ -1358,18 +1359,18 @@ dependencies = [
 
 [[package]]
 name = "l-viz-glsl-frontend"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3df3dc5564dbfbeeca96cc8891eb76271853c9aa6297430d317bcbb53eb683"
+checksum = "98a6fe6d97e76aea743017d7f6c3b6513c340158c616a03de2906f15ac49174c"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "l-viz-glsl-to-wgsl"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72393b6245dc34491ebe36f55040a4e64054386e6c4ceb84240e46ed69d15c24"
+checksum = "97e24da4245e29e8fe8bdfc2ec119f05152082dc0b1217737fd85aae029c3457"
 dependencies = [
  "l-viz-glsl-frontend",
  "thiserror 2.0.20",
@@ -1377,18 +1378,18 @@ dependencies = [
 
 [[package]]
 name = "l-viz-hlsl-frontend"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d3153ff6bfa03ba5c6ce04d9ae5454b4c07bf5551c074b9037fe12a0c83d386"
+checksum = "964dc4d46ac2063757c52c7333e0d0d77ccbb47c9833c8e04dc028d1cc1dd609"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "l-viz-hlsl-to-wgsl"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7ada8ecb9699f27c7d2a1023fbf03a5140f2f9e5712a3b0af76093f08dfa476"
+checksum = "2b7a6b85172b0647caf7fbe13b01542a151466b5a8253e9367da3b8442e1357d"
 dependencies = [
  "l-viz-hlsl-frontend",
  "thiserror 2.0.20",
@@ -1396,9 +1397,9 @@ dependencies = [
 
 [[package]]
 name = "l-viz-isf-frontend"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8028047f2d1f9088bb9b755cbb2b3a53ea9add26abc1f7b512361e7c061f0b32"
+checksum = "36517aec24eac0dabaac4f7dd2f138c39aeeb6c48158a15073e0ff3dc7db1dc6"
 dependencies = [
  "l-viz-glsl-frontend",
  "serde",
@@ -1408,9 +1409,9 @@ dependencies = [
 
 [[package]]
 name = "l-viz-isf-to-wgsl"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abd98b0a202c0336fd50c19138f6cbcd221342c926784b096a578f9f75df4066"
+checksum = "3ca9eb2089187e1774384b3efd70178530ac247e0f5890cf477b870eced072bb"
 dependencies = [
  "l-viz-glsl-to-wgsl",
  "l-viz-isf-frontend",
@@ -1419,9 +1420,9 @@ dependencies = [
 
 [[package]]
 name = "l-viz-milk-ir"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "537caaa07fa168edf3e2e31441090d8622f9bbaad4568a75fc376cb36fe2d7d5"
+checksum = "64e40280e764667a697d96430a32b4ccf33b64ab90ea8198c156999e6f93916a"
 dependencies = [
  "l-viz-milk-parser",
  "serde",
@@ -1430,18 +1431,18 @@ dependencies = [
 
 [[package]]
 name = "l-viz-milk-parser"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97683cc073b3f095b459925bedd5399c73a2071b1106b97d220c4c3aad898760"
+checksum = "c87d3c1cf43b0b41445b3df374808fb61f52d190e32d20d900c47a5958653710"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "l-viz-milkdrop-engine"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80b4084e935883e543383c2ded2a8d8b0521097eea6b2c9a36076ce590a3fb98"
+checksum = "c99524849034c068f6e8cb288ea1737fa2760ed77ebfaa84f637e9cc78611282"
 dependencies = [
  "bytemuck",
  "evalexpr",
@@ -1453,24 +1454,24 @@ dependencies = [
 
 [[package]]
 name = "l-viz-nseel2"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06dff136b612c2cd80011986ee59582cef8ba93db86d60b5718ee0cf5b0f07cf"
+checksum = "2e15bf45380e23dd9a8499dc31dba72bdf2bbacffb02af64ab94a21ccf64833f"
 
 [[package]]
 name = "l-viz-nseel2-to-wgsl"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be649f4fc46e24779ce6e2506eedbc33877e65c8c6cd5dc35bf4e7917361b902"
+checksum = "b9c11591a57dd702675e531eb78f9307923739463340f024f687ca6b89737b15"
 dependencies = [
  "l-viz-nseel2",
 ]
 
 [[package]]
 name = "l-viz-shadertoy-frontend"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb11f2810478bd1187320ab2a8ad43fc337d49b849af264d0751fcb9bb36c351"
+checksum = "eab0d35e05ca40738ab77c982360ad0dd49faa47911e4830ef53e36a74c1b040"
 dependencies = [
  "l-viz-glsl-frontend",
  "regex",
@@ -1481,9 +1482,9 @@ dependencies = [
 
 [[package]]
 name = "l-viz-shadertoy-to-wgsl"
-version = "0.1.0"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c362870bccda88c9cc1b6c93894d0656801bad95acf7e3e5cf30df899c8698c"
+checksum = "ea8cbbf88ab143a15a9cb4288b01b8ccacbf5ee10a56a0e6d7314bd5ef759072"
 dependencies = [
  "l-viz-glsl-frontend",
  "l-viz-glsl-to-wgsl",

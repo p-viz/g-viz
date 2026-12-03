@@ -90,9 +90,17 @@ impl Renderer {
             suballocated_device_memory_block_size: (16 * 1024 * 1024)..(64 * 1024 * 1024),
         };
 
+        let mut required_features = wgpu::Features::empty();
+        if adapter
+            .features()
+            .contains(wgpu::Features::FLOAT32_FILTERABLE)
+        {
+            required_features |= wgpu::Features::FLOAT32_FILTERABLE;
+        }
+
         let (device, queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("gviz-device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::default(),
             memory_hints,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),

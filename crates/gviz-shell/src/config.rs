@@ -26,10 +26,14 @@ pub struct Config {
     pub preset_interval: u64,
     /// Crossfade speed: slow | standard | fast | random | <ms>.
     pub transition_speed: String,
-    /// Beat-triggered instant preset switches (startup-only).
+    /// Beat-triggered instant preset switches (default: on).
     pub hard_cuts: bool,
-    /// Beat-triggered glitch effect + preset switch (startup-only).
+    /// Beat-triggered glitch effect + preset switch (legacy/CLI).
     pub glitch_cuts: bool,
+    /// Maximum internal render height in pixels (0 = Native, e.g. 1440 / 1080 / 720).
+    pub max_render_height: u32,
+    /// ImGui color theme ID (e.g. "p-viz", "catppuccin", "tokyo_night", "nord", "gruvbox", "amber_crt").
+    pub theme: String,
 }
 
 /// Production clamp for preset auto-advance: 0 = disabled, 1 = smoke-test
@@ -57,8 +61,10 @@ impl Default for Config {
             dev_mode: false,
             preset_interval: 15,
             transition_speed: "random".to_string(),
-            hard_cuts: false,
+            hard_cuts: true,
             glitch_cuts: false,
+            max_render_height: 720,
+            theme: "p-viz".to_string(),
         }
     }
 }
@@ -110,6 +116,12 @@ impl Config {
         });
         config.apply_field(&value, &["glitchCuts", "glitch_cuts"], |c, v| {
             c.glitch_cuts = v;
+        });
+        config.apply_field(&value, &["maxRenderHeight", "max_render_height"], |c, v| {
+            c.max_render_height = v;
+        });
+        config.apply_field(&value, &["theme"], |c, v| {
+            c.theme = v;
         });
 
         Ok(config)
