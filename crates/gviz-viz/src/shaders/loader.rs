@@ -707,15 +707,17 @@ fn build_dynamic_effect(
             ShaderFormat::GlslShaderToy | ShaderFormat::GlslGeneric => {
                 let is_isf = isf_metadata.is_some();
                 if is_isf {
-                    // WGSL-IN path: l-viz isf-frontend + isf-to-wgsl emit a single
-                    // naga-valid fragment directly (no GLSL-text rewriting). ISF
-                    // PASSES are not yet modelled by the WGSL-IN emitter, so the
-                    // per-pass metadata is cleared and the single fragment is
-                    // rendered as one fullscreen-quad pass (see IsfEffect).
-                    let wgsl = super::isf::transpile_isf(&shader_source.source)
-                        .map_err(|e| format!("ISF WGSL-IN conversion error: {e}"))?;
+                    let (wgsl, pass_wgsls) =
+                        super::isf::transpile_isf_passes(&shader_source.source)
+                            .map_err(|e| format!("ISF WGSL-IN conversion error: {e}"))?;
                     if let Some(ref mut m) = isf_metadata {
-                        m.passes = Vec::new();
+                        if !pass_wgsls.is_empty() && pass_wgsls.len() == m.passes.len() {
+                            for (pass, w) in m.passes.iter_mut().zip(pass_wgsls) {
+                                pass.wgsl = Some(w);
+                            }
+                        } else {
+                            m.passes = Vec::new();
+                        }
                     }
                     shader_source.isf_metadata = isf_metadata.clone();
                     wgsl
@@ -924,7 +926,8 @@ fn discover_recursive_with_check(
         {
             match ext {
                 "wgsl" | "fs" | "milk" | "json" => {
-                    if let Ok(content) = fs::read_to_string(&path) {
+                    if let Ok(bytes) = fs::read(&path) {
+                        let content = String::from_utf8_lossy(&bytes);
                         let format = detect_format(&path, &content);
                         let is_isf = super::isf::extract_isf_block(&content).is_some();
                         let diag = match format {

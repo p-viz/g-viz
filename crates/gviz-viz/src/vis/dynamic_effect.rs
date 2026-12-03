@@ -702,10 +702,13 @@ pub fn recreate_isf_bind_groups(
 
             if node.name.starts_with("Pass ") {
                 let pass_idx: usize = node.name["Pass ".len()..].parse().unwrap_or(0);
+                let pass_uniform_buf = effect
+                    .pass_uniform_buffer(pass_idx)
+                    .unwrap_or(uniform_buffer);
                 let mut entries = vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: uniform_buffer.as_entire_binding(),
+                        resource: pass_uniform_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -731,25 +734,24 @@ pub fn recreate_isf_bind_groups(
                 let has_audio_input = isf_inputs
                     .iter()
                     .any(|p| p.type_ == "audio" || p.type_ == "audioFFT");
-                let mut next_channel = if has_audio_input { 2 } else { 1 };
-                let mut mapped_first_image = false;
+                // Must match `l-viz/crates/isf-to-wgsl/src/codegen.rs`:
+                // audio -> 0, audioFFT -> 1, then image/texture inputs and
+                // PASSES targets sequentially starting at 2 (or 0 without audio).
+                let mut next_channel = if has_audio_input { 2u32 } else { 0u32 };
                 let image_fallback: &wgpu::TextureView = pviz_view.as_ref().unwrap_or(audio_view);
 
                 for param in &isf_inputs {
                     match param.type_.as_str() {
-                        "image" | "audio" | "audioFFT" | "texture" => {
-                            if param.type_ == "audio" {
-                                channel_views.push((0, audio_view_isf_wave));
-                            } else if param.type_ == "audioFFT" {
-                                channel_views.push((1, audio_view_isf_fft));
-                            } else if !has_audio_input && !mapped_first_image {
-                                mapped_first_image = true;
-                                channel_views.push((0, image_fallback));
-                            } else {
-                                let ch = next_channel.min(9);
-                                next_channel += 1;
-                                channel_views.push((ch, image_fallback));
-                            }
+                        "audio" => {
+                            channel_views.push((0, audio_view_isf_wave));
+                        }
+                        "audioFFT" => {
+                            channel_views.push((1, audio_view_isf_fft));
+                        }
+                        "image" | "texture" => {
+                            let ch = next_channel.min(9);
+                            next_channel += 1;
+                            channel_views.push((ch, image_fallback));
                         }
                         _ => {}
                     }

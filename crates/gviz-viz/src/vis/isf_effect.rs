@@ -26,6 +26,7 @@ pub struct IsfEffect {
     isf_uniform_buffer: Option<wgpu::Buffer>,
     isf_uniform_data: Vec<u8>,
     render_graph: RenderGraph,
+    pass_uniform_buffers: HashMap<usize, ((u32, u32), wgpu::Buffer)>,
     bind_groups_dirty: bool,
     auto_phases: HashMap<String, f32>,
     isf_image: Option<crate::vis::isf_texture::IsfImageTexture>,
@@ -46,6 +47,7 @@ impl IsfEffect {
             isf_uniform_buffer: None,
             isf_uniform_data: Vec::new(),
             render_graph: RenderGraph::new(),
+            pass_uniform_buffers: HashMap::new(),
             bind_groups_dirty: true,
             auto_phases: HashMap::new(),
             isf_image: None,
@@ -62,6 +64,10 @@ impl IsfEffect {
 
     pub fn uniform_buffer(&self) -> Option<&wgpu::Buffer> {
         self.uniform_buffer.as_ref()
+    }
+
+    pub fn pass_uniform_buffer(&self, pass_idx: usize) -> Option<&wgpu::Buffer> {
+        self.pass_uniform_buffers.get(&pass_idx).map(|(_, b)| b)
     }
 
     pub fn storage_buffer(&self) -> Option<&wgpu::Buffer> {
@@ -173,17 +179,60 @@ impl VisualEffect for IsfEffect {
             immediate_size: 0,
         });
 
+        self.uniforms.frame = 0;
+        self.pass_uniform_buffers.clear();
+        let float_format = if device
+            .features()
+            .contains(wgpu::Features::FLOAT32_FILTERABLE)
+        {
+            wgpu::TextureFormat::Rgba32Float
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
+
         let mut graph = RenderGraph::new();
         if !self.isf_metadata.passes.is_empty() {
+            let mut last_pass_blit_target: Option<String> = None;
             for (pass_idx, pass) in self.isf_metadata.passes.iter().enumerate() {
                 let is_last = pass_idx == self.isf_metadata.passes.len() - 1;
-                let output = if let Some(ref target) = pass.target {
-                    Some(target.clone())
-                } else if is_last {
-                    None
+                let needs_intermediate = !is_last || pass.persistent;
+                let output = if needs_intermediate {
+                    let target_name = pass
+                        .target
+                        .clone()
+                        .unwrap_or_else(|| format!("_isf_pass_{}", pass_idx));
+                    if is_last {
+                        last_pass_blit_target = Some(target_name.clone());
+                    }
+                    Some(target_name)
                 } else {
-                    Some(format!("_isf_pass_{}", pass_idx))
+                    None
                 };
+
+                let (pass_w, pass_h) = if needs_intermediate {
+                    pass.resolve_dimensions(config.width, config.height)
+                } else {
+                    (config.width, config.height)
+                };
+                let target_format = if needs_intermediate && pass.float {
+                    float_format
+                } else {
+                    config.texture_format
+                };
+                if let Some(ref out_name) = output {
+                    graph.set_target_spec(out_name.clone(), pass_w, pass_h, target_format);
+                }
+                if (pass_w, pass_h) != (config.width, config.height) {
+                    let mut pass_uniforms = self.uniforms;
+                    pass_uniforms.resolution = [pass_w as f32, pass_h as f32];
+                    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(&format!("{} Pass {} Uniforms", self.name, pass_idx)),
+                        contents: cast_slice(&[pass_uniforms]),
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    });
+                    self.pass_uniform_buffers
+                        .insert(pass_idx, ((pass_w, pass_h), buf));
+                }
 
                 let mut node_inputs = Vec::new();
                 for param in &self.isf_metadata.inputs {
@@ -197,12 +246,11 @@ impl VisualEffect for IsfEffect {
 
                 for (other_pass_idx, other_pass) in self.isf_metadata.passes.iter().enumerate() {
                     if let Some(ref target) = other_pass.target {
-                        let node_input = if other_pass_idx >= pass_idx {
-                            NodeInput::Feedback(target.clone())
-                        } else {
-                            NodeInput::Texture(target.clone())
-                        };
-                        node_inputs.push(node_input);
+                        if other_pass_idx < pass_idx {
+                            node_inputs.push(NodeInput::Texture(target.clone()));
+                        } else if other_pass.persistent {
+                            node_inputs.push(NodeInput::Feedback(target.clone()));
+                        }
                     }
                 }
 
@@ -231,8 +279,10 @@ impl VisualEffect for IsfEffect {
                         module: &fs_module,
                         entry_point: Some("fs_main"),
                         targets: &[Some(wgpu::ColorTargetState {
-                            format: config.texture_format,
-                            blend: Some(wgpu::BlendState::REPLACE),
+                            format: target_format,
+                            // `Rgba32Float` is not blendable in wgpu; `None`
+                            // overwrites directly (equivalent to REPLACE).
+                            blend: None,
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -260,13 +310,7 @@ impl VisualEffect for IsfEffect {
                 });
             }
 
-            if let Some(ref last_target) = self
-                .isf_metadata
-                .passes
-                .last()
-                .expect("passes non-empty")
-                .target
-            {
+            if let Some(last_target) = last_pass_blit_target {
                 let blit_pipeline = {
                     let vs_module = device
                         .create_shader_module(wgpu::include_wgsl!("shaders/fullscreen_quad.wgsl"));
@@ -399,6 +443,12 @@ impl VisualEffect for IsfEffect {
             0,
             cast_slice(&[self.uniforms]),
         );
+        for ((pw, ph), buf) in self.pass_uniform_buffers.values() {
+            let mut pass_uniforms = self.uniforms;
+            pass_uniforms.resolution = [*pw as f32, *ph as f32];
+            queue.write_buffer(buf, 0, cast_slice(&[pass_uniforms]));
+        }
+        self.uniforms.frame = self.uniforms.frame.wrapping_add(1);
         queue.write_buffer(
             self.storage_buffer
                 .as_ref()
@@ -471,10 +521,220 @@ impl VisualEffect for IsfEffect {
     }
 
     fn is_multi_pass(&self) -> bool {
-        self.isf_metadata.passes.len() > 1
+        self.isf_metadata.passes.len() > 1 || self.isf_metadata.passes.iter().any(|p| p.persistent)
     }
 
     fn render_graph(&self) -> Option<&RenderGraph> {
         Some(&self.render_graph)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shaders::isf::{deserialize_isf, extract_isf_block, transpile_isf_passes};
+
+    fn test_device_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()?;
+        let mut features = wgpu::Features::empty();
+        if adapter
+            .features()
+            .contains(wgpu::Features::FLOAT32_FILTERABLE)
+        {
+            features |= wgpu::Features::FLOAT32_FILTERABLE;
+        }
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("isf-test-device"),
+            required_features: features,
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    fn readback_rgba(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        let bpr = (w * 4).div_ceil(256) * 256;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("isf-readback"),
+            size: (bpr * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for row in 0..h as usize {
+            let start = row * bpr as usize;
+            pixels.extend_from_slice(&data[start..start + (w * 4) as usize]);
+        }
+        drop(data);
+        staging.unmap();
+        pixels
+    }
+
+    #[test]
+    fn multipass_isf_accumulates_persistent_float_buffers_across_frames() {
+        let Some((device, queue)) = test_device_queue() else {
+            return;
+        };
+        let src = r#"/*{
+  "INPUTS": [
+    { "NAME": "speed", "TYPE": "float", "DEFAULT": 1.0, "MIN": 1.0, "MAX": 1.0 }
+  ],
+  "PASSES": [
+    { "TARGET": "timeBuffer", "PERSISTENT": true, "FLOAT": true, "WIDTH": 1, "HEIGHT": 1 },
+    { "TARGET": "slotBuffer", "PERSISTENT": true, "FLOAT": true, "WIDTH": 4, "HEIGHT": 1 },
+    { "TARGET": "finalOutput" }
+  ],
+  "ISFVSN": "2"
+}*/
+void main() {
+    if (PASSINDEX == 0) {
+        vec4 prev = IMG_NORM_PIXEL(timeBuffer, vec2(0.5));
+        float t = (FRAMEINDEX == 0) ? 0.1 : prev.r + speed * TIMEDELTA;
+        gl_FragColor = vec4(t, 0.0, 0.0, 1.0);
+    } else if (PASSINDEX == 1) {
+        float x = isf_FragNormCoord.x;
+        if (x < 0.25) { gl_FragColor = vec4(0.2, 0.0, 0.0, 1.0); }
+        else if (x < 0.5) { gl_FragColor = vec4(0.4, 0.0, 0.0, 1.0); }
+        else if (x < 0.75) { gl_FragColor = vec4(0.6, 0.0, 0.0, 1.0); }
+        else { gl_FragColor = vec4(0.8, 0.0, 0.0, 1.0); }
+    } else {
+        float t = IMG_NORM_PIXEL(timeBuffer, vec2(0.5)).r;
+        float slot3 = IMG_NORM_PIXEL(slotBuffer, vec2(0.875, 0.5)).r;
+        gl_FragColor = vec4(clamp(t, 0.0, 1.0), slot3, 0.5, 1.0);
+    }
+}
+"#;
+        let json = extract_isf_block(src).expect("ISF JSON block");
+        let mut meta = deserialize_isf(&json).expect("ISF metadata");
+        let (final_wgsl, pass_wgsls) = transpile_isf_passes(src).expect("transpile multipass ISF");
+        assert_eq!(pass_wgsls.len(), 3);
+        for (p, w) in meta.passes.iter_mut().zip(pass_wgsls) {
+            p.wgsl = Some(w);
+        }
+
+        let (w, h) = (16u32, 16u32);
+        let config = RenderConfig {
+            width: w,
+            height: h,
+            grid_width: w,
+            grid_height: h,
+            texture_format: wgpu::TextureFormat::Rgba8Unorm,
+            transition_speed: crate::renderer::TransitionSpeed::Standard,
+            grid_refresh_rate: 60,
+            enable_profiling: false,
+        };
+
+        let mut effect = IsfEffect::new("test_multipass", meta, final_wgsl);
+        effect.init(&device, &config);
+        assert!(effect.is_multi_pass());
+
+        let mk_tex = |label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let target = mk_tex("target");
+        let dummy = mk_tex("dummy");
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_view = dummy.create_view(&wgpu::TextureViewDescriptor::default());
+        let features = AudioFeatures::default();
+
+        let mut render_frame = |time: f32, dt: f32| -> [u8; 4] {
+            effect.update(&queue, &features, time, dt, (w, h));
+            effect.bind_textures(
+                &device,
+                &dummy_view,
+                &dummy_view,
+                &dummy_view,
+                &dummy_view,
+                &dummy_view,
+            );
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let ext = [("audio".to_string(), &dummy_view)];
+            effect
+                .render_graph()
+                .execute(&mut enc, &target_view, &ext, &features);
+            queue.submit(Some(enc.finish()));
+            let px = readback_rgba(&device, &queue, &target, w, h);
+            [px[0], px[1], px[2], px[3]]
+        };
+
+        // Frame 0: FRAMEINDEX == 0 -> t = 0.1 (~26), slot3 = 0.8 (~204), b = 0.5 (~128)
+        let f0 = render_frame(10.0, 0.25);
+        // Frame 1: FRAMEINDEX == 1 -> t = 0.1 + 0.25 = 0.35 (~89)
+        let f1 = render_frame(10.25, 0.25);
+        // Frame 2: FRAMEINDEX == 2 -> t = 0.35 + 0.25 = 0.60 (~153)
+        let f2 = render_frame(10.50, 0.25);
+
+        assert!(
+            (f0[0] as i32 - 26).abs() <= 4,
+            "Frame 0 red should be ~26 (0.1), got {f0:?}"
+        );
+        assert!(
+            (f0[1] as i32 - 204).abs() <= 4,
+            "Frame 0 green (4x1 slot3) should be ~204 (0.8), got {f0:?}"
+        );
+        assert!(
+            (f1[0] as i32 - 89).abs() <= 4,
+            "Frame 1 red should accumulate to ~89 (0.35), got {f1:?}"
+        );
+        assert!(
+            (f2[0] as i32 - 153).abs() <= 4,
+            "Frame 2 red should accumulate to ~153 (0.60), got {f2:?}"
+        );
     }
 }

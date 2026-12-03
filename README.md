@@ -1,8 +1,6 @@
 # g-viz
 
-Desktop GUI audio visualizer — the **G**UI member of the **p-viz** ecosystem,
-sitting on [`l-viz`](../l-viz) (shader transpilation core) alongside
-[`t-viz`](../t-viz) (terminal visualizer).
+Desktop GUI audio visualizer — the **G**UI member of the **p-viz** ecosystem, built on SDL3, `wgpu 30`, Dear ImGui, and [`l-viz`](https://crates.io/crates/l-viz) alongside [`t-viz`](../t-viz) (terminal visualizer).
 
 ```
                   ┌──────────────────────────────────────────────┐
@@ -12,136 +10,123 @@ sitting on [`l-viz`](../l-viz) (shader transpilation core) alongside
                   ▼                                              ▼
       ┌───────────────────────┐                      ┌───────────────────────┐
       │         t-viz         │                      │         g-viz         │
-      │     (Terminal TUI)    │                      │   this crate (GUI)    │
-      └───────────────────────┘                      └───────────────────────┘
+      │     (Terminal TUI)    │                      │   (Desktop GUI/wgpu)  │
+      └───────────┬───────────┘                      └───────────┬───────────┘
+                  └──────────────────────┬───────────────────────┘
+                                         ▼
+                             ┌───────────────────────┐
+                             │         l-viz         │
+                             │  (lib-viz Core Engine)│
+                             └───────────────────────┘
 ```
 
-## Status: Phase 2 — retro audio formats ✅
+## Features
 
-Full t-viz audio parity:
+- **Audio Playback & Capture** — Play MP3, FLAC, WAV, OGG, M4A, and AAC via `symphonia`, or capture system-wide loopback audio and live microphone input. Drag-and-drop files or folders directly onto the window, or browse with native file/folder dialogs (including `.m3u` playlists).
+- **Retro Audio Formats** — Play Amiga tracker modules (MOD, XM, S3M, IT via `xmrs`/`xmrsplayer` with seek support) and C64 SID (PSID/RSID via `sidera` 6502 emulation with HVSC `Songlengths` database support).
+- **Real-Time Audio Analysis** — 4096-pt stereo FFT, perceptual frequency bands (bass/mid/treble), beat detection, and live FFT sensitivity adjustment (`0.00–2.00` slider or `f` hotkey cycling).
+- **Full Shader Ecosystem via `l-viz`** — Native WGSL (`.wgsl`), MilkDrop (`.milk`), ShaderToy GLSL/JSON (`.glsl`, `.json`, `.zip`), ISF 2.0 (`.fs`), plus built-in Equaliser Bars and Spectrogram presets.
+- **Multi-Pass GPU Pipeline** — Linear float ShaderToy Buffers A–D and full multi-pass ISF 2.0 (`PASSES`, persistent float ping-pong buffers, custom pass dimensions) via the RenderGraph pipeline, with on-demand LRU compilation and background neighbor prefetch.
+- **Transitions & Beat Cuts** — 8-mode crossfade transition shader (fade, wipe, iris, dissolve, swirl, zoom, pixelate) with configurable speed, beat-triggered Hard Cuts (disabled when presets are locked), and dev-mode hot reload.
+- **Polished Overlay UI** — Collapsible Dear ImGui interface (`i` cycles Info Bar → Media/Presets → All → Hidden) with auto-expanding Queue and Preset lists, 6 tri-color themes led by `p-viz` (Neon Sunset), render resolution cap (`Native` / `1440p` / `1080p` / `720p`, defaulting to `720p`), VSync & FPS cap controls, transient Volume and FFT Sensitivity HUD pills, Debug Console, and persisted `gviz.json` settings.
 
-- **Tracker modules** — Amiga MOD, XM, S3M, IT via `xmrs`/`xmrsplayer`
-  (extension fast-path + symphonia-failure fallback)
-- **C64 SID** — PSID/RSID via `sidera` + the built-in 6502 emulator,
-  HVSC Songlengths database support (`--songlengths <file>` for durations)
-- Verified by the lifted synthetic-SID suite (loader→engine round-trip) and
-  retro extension dispatch through scan/loader
+## Controls
 
-## Status: Phase 1c — playlist, transitions, beat-cuts ✅
+Keyboard shortcuts mirror `t-viz` (lowercase = audio/UI/quit, uppercase = presets):
 
-Core playback/preset orchestration now at t-viz parity:
+| Key | Action |
+|-----|--------|
+| `Space` / `p` | Play / Pause |
+| `b` / `n` | Previous / Next track |
+| `[` / `]` | Seek backward / forward 5s (non-SID formats) |
+| `-` | Volume down (5% step) |
+| `=` / `+` | Volume up (5% step) |
+| `m` | Mute / Unmute |
+| `f` | Cycle live FFT sensitivity (`Very Low` / `Low` / `Default` / `High`) |
+| `r` | Music repeat (`Off` / `All` / `One`) |
+| `s` | Music shuffle |
+| `{` / `}` | Previous / Next preset |
+| `R` | Preset auto-advance cycle (`Off` / `Sequential` / `Shuffle`) |
+| `S` | Preset shuffle |
+| `i` / `I` | Cycle UI visibility (`Info Bar` → `Info + Media/Presets` → `All` → `Hidden`) |
+| `F` / `F11` | Toggle fullscreen |
+| `q` / `Ctrl+C` | Quit |
 
-- **Playlist** — folder scan / m3u-style queues, queue browser (click to
-  play), prev/next with double-tap-restart, shuffle + repeat off/all/one,
-  track-end auto-advance with pause-at-end; native **file/folder explorer**
-  dialogs for loading (media extensions + `.m3u`)
-- **Transitions** — crossfaded preset switching through the 8-mode
-  transition shader (fade/wipe/iris/dissolve/swirl/zoom/pixelate), speed
-  from config (`slow|standard|fast|random|<ms>`)
-- **Beat cuts** — hard-cuts and glitch-cuts (400ms decrunching overlay) on
-  the 30s-cooldown / random-window controller; `--hard-cuts` `--glitch-cuts`
-- **Preset auto-advance** — interval slider (persisted) + Sequential/Shuffle/
-  Off cycling modes
+## CLI Options
 
-## Status: Phase 1b — full shader preset ecosystem ✅
+| Arg | Type | Description |
+|-----|------|-------------|
+| `--media <path>` | Path | Audio file, folder, or `.m3u` playlist to load on startup |
+| `--presets <dir>` | Path | Override preset directory on startup |
+| `--interval <secs>` | u64 | Preset auto-advance interval in seconds (`0` = disabled) |
+| `--transition <speed>` | string | Crossfade speed: `slow`, `standard`, `fast`, `random`, or custom ms value |
+| `--hard-cuts` | flag | Enable beat-triggered instant preset switches |
+| `--glitch-cuts` | flag | Enable beat-triggered glitch effect + preset switch |
+| `--songlengths <file>` | Path | Path to HVSC `Songlengths.md5` / `Songlengths.txt` for C64 SID durations |
 
-Everything in 1a, plus the complete t-viz preset ecosystem (verified against
-the 10,433-preset community corpus, 0 skipped):
+## Build & Run
 
-- **Preset formats** — WGSL, Shadertoy GLSL (+ JSON multi-pass), ISF,
-  MilkDrop `.milk` and shader-pack ZIPs; all transpilation via **l-viz**
-  (contract path for MilkDrop, WGSL-IN emitters for Shadertoy/ISF), naga-
-  validated
-- **EffectRegistry** — on-demand compilation with a bounded MRU cache,
-  background neighbor prefetch (4 MB-stack threads), per-preset diagnostics
-- **Hot reload** — dev-mode file watcher recompiles presets on save; errors
-  surface in the log console and the Presets window
-- **UI** — clickable preset browser (prev/next + list), last-error display;
-  `--presets <dir>` CLI override; persisted `preset_dir` / `dev_mode`
+Prerequisites: `rustup` (toolchain pinned via `rust-toolchain.toml`), a C/C++ toolchain, CMake, and Ninja (SDL3 and cimgui build from source).
 
-## Status: Phase 1a — real audio pipeline ✅
+```bash
+cargo build --release                      # produces target/release/g-viz
+cargo run --release -- --presets ./presets # launch with a preset pack
+cargo test --workspace -- --test-threads=1 # unit & GPU tests
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
 
-Fullscreen visualizer under a Dear ImGui overlay with live audio:
+On Windows, the cargo-built `SDL3.dll` is placed next to the `g-viz.exe` binary by the `sdl3` build script automatically.
 
-- **Audio** — symphonia file playback (MP3/FLAC/WAV/OGG/M4A/AAC), WASAPI
-  loopback capture, mic input, seek; decode thread → ring buffer → cpal out
-- **Analysis** — 4096-pt stereo FFT, perceptual bands, beat detection,
-  EQ/linear/MilkDrop bin shaping (extracted from t-viz as `AudioAnalyzer`)
-- **Presets** — Equaliser Bars / Spectrogram / decrunching built-ins with
-  prev/next cycling
-- **UI** — transport window (play/pause/seek/volume-less transport, path
-  loader, loopback/mic), preset browser, settings (vsync, FPS cap,
-  sensitivity — persisted to `gviz.json`), log console
-- Drag-and-drop media onto the window; `--media <path>` CLI arg
+## Presets
 
-Phase 0 spike (shell + scene/overlay composition) and Phase 1a (audio
-pipeline) are complete and documented above. Next: playlist management,
-transitions/beat-cuts, retro audio formats, GUI-native extras
-(mouse-reactive uniforms, drag-drop presets).
+The community preset corpus lives in the separate [p-viz-preset-pack](https://github.com/p-viz/p-viz-preset-pack) repository — clone it and point `g-viz` at it via `--presets` or the Presets folder browser:
 
-## Layout
+```bash
+git clone https://github.com/p-viz/p-viz-preset-pack
+cargo run --release -- --media ~/music/track.mp3 --presets p-viz-preset-pack
+```
+
+## Workspace Layout
 
 ```
 crates/
-├── gviz-shell/          # Application shell (adapted from rWSIUI)
+├── gviz-shell/          # App-agnostic SDL3 + wgpu + Dear ImGui application shell
 │   └── src/
-│       ├── app.rs       # Orchestrator: events → update → scene → overlay → pace
-│       ├── renderer.rs  # Surface/swapchain + scene|overlay pass composition
-│       ├── stage.rs     # Stage trait: the shell ↔ visualizer seam
-│       ├── ui.rs        # dear-imgui context/platform/renderer wiring + theme
-│       ├── window.rs    # HiDPI SDL3 window creation
-│       ├── config.rs    # serde JSON config (snake_case out, camelCase in)
-│       ├── logger.rs    # Ring buffer + log facade implementation
-│       ├── task_queue.rs# Single worker (4 MB stack), oneshot futures
-│       ├── oneshot.rs   # std-only oneshot channel
-│       ├── vsync.rs     # Present-mode mapping + pacing math (pure fns)
-│       └── executor.rs  # Tiny block_on for adapter requests/tests
-├── gviz-viz/            # Visualization core (lifted from t-viz)
+│       ├── app.rs       # Event loop: input → update → scene → overlay → pacing
+│       ├── renderer.rs  # Surface/swapchain + scene/overlay pass composition
+│       ├── stage.rs     # Stage trait: the shell ↔ visualizer boundary
+│       ├── ui.rs        # Dear ImGui context, renderer wiring, and 6 UI themes
+│       ├── window.rs    # HiDPI SDL3 window creation & embedded window icon
+│       ├── config.rs    # Persisted gviz.json configuration
+│       ├── logger.rs    # Async bounded ring-buffer logger + log facade
+│       ├── task_queue.rs# Background worker queue & oneshot futures
+│       └── vsync.rs     # Present-mode mapping & frame pacing
+├── gviz-viz/            # Visualization core (l-viz contract host + audio engine)
+│   ├── assets/          # Bundled MilkDrop textures (milkdrop/) & pviz.jpg icon
 │   └── src/
-│       ├── analysis.rs  # Per-frame AudioFeatures pipeline (from engine/frame.rs)
-│       ├── audio/       # AudioEngine: symphonia decode, cpal out, loopback/mic, seek
-│       ├── config/      # MilkDrop parameter defaults (extracted)
-│       ├── engine/      # TransientState (extracted; hot-reload + registry shared)
-│       ├── fft/         # FFT processor, EQ bins, band energies, features
+│       ├── analysis.rs  # Per-frame AudioFeatures pipeline
+│       ├── audio/       # AudioEngine: symphonia, tracker, SID, cpal, loopback/mic
+│       ├── fft/         # 4096-pt stereo FFT, perceptual bands, beat detection
 │       ├── renderer/    # Contract bindings, pipelines, RenderGraph, uniforms
-│       ├── shaders/     # Loader/discovery, hot-reload watcher, error log,
-│       │                #   zip packs (transpilation delegated to l-viz)
-│       ├── vis/         # VisualEffect trait, built-ins, DynamicEffect,
-│       │                #   EffectRegistry, MilkDrop/Shadertoy/ISF effects
-│       └── stage.rs     # VizStage: implements gviz-shell Stage; shared UI links
-└── gviz/                # Binary entry point + overlay UI windows
+│       ├── shaders/     # Discovery, zip packs, hot-reload watcher (l-viz transpilation)
+│       ├── vis/         # EffectRegistry, built-ins, MilkDrop / ShaderToy / ISF effects
+│       └── stage.rs     # VizStage implementing gviz-shell::Stage
+└── gviz/                # Binary crate (`g-viz`) entry point, hotkeys & overlay UI
 ```
 
-## Build & run
+## Design Notes
 
-Prerequisites: rustup (1.98 pinned via `rust-toolchain.toml`), a C toolchain
-+ CMake + Ninja (SDL3 and cimgui build from source).
+- **Shell is app-agnostic.** `gviz-shell` knows nothing about shaders; it drives a generic `Stage` (`update` / `render_scene` / `resize`) and delegates UI drawing to an application-provided closure returning `UiActions`.
+- **Scene paints first.** The visualizer renders directly into the swapchain view (or a capped resolution render target up-scaled to the swapchain); the ImGui overlay pass then loads without clearing so effects span the full window cleanly.
+- **Contract-conformant rendering.** All MilkDrop, ShaderToy, and ISF shaders compile through `l-viz` against the frozen WebGPU render contract.
 
-```bash
-cargo run            # debug build + launch
-cargo test           # unit tests (pure logic + GPU adapter-gated)
-cargo clippy --workspace --all-targets   # zero warnings expected
-cargo fmt --all --check
-```
+## License
 
-On Windows the cargo-built `SDL3.dll` is placed next to the binary by the
-sdl3 crate build script automatically.
+This project is licensed under the [MIT License](LICENSE).
 
-## Design notes
+Shader presets are distributed separately via the [p-viz-preset-pack](https://github.com/p-viz/p-viz-preset-pack) repository and remain subject to their original authors' license terms.
 
-- **Shell is app-agnostic.** `gviz-shell` knows nothing about shaders; it
-  drives a generic `Stage` (update / render_scene / resize) and delegates UI
-  drawing to an application-provided closure returning `UiActions`.
-- **Scene paints first.** The visualizer records its own render passes
-  against the swapchain view; the ImGui overlay pass then *loads* instead of
-  clearing, so effects cover fullscreen without an extra blit. When no scene
-  paints, the overlay clears to the background color.
-- **Contract-conformant output.** Effects target whatever view they are
-  given ("Final Output (Target View / Screen)" per l-viz RENDER-CONTRACT);
-  multi-pass feedback textures are sized by the graph at compile time.
-- **Lift & adapt strategy.** gviz-viz mirrors t-viz module paths so lifted
-  files keep working unmodified; divergences (e.g. `layout_entries` extracted
-  from `dynamic_effect`) are noted in module docs. Converge into shared
-  ecosystem crates later.
+## Warning
 
-MIT licensed, like the rest of p-viz.
+**Photosensitive Seizure Warning:** This application renders rapidly flashing and high-contrast visual effects. It may trigger seizures in individuals with photosensitive epilepsy. Use at your own risk. If you have a history of seizures or epilepsy, consult a doctor before use.

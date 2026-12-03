@@ -439,34 +439,11 @@ impl AudioDecoderBackend for SidBackend {
         Ok(Some(samples))
     }
 
-    fn seek(&mut self, target: Duration) -> Result<Duration, SeekError> {
-        let target_secs = target.as_secs_f64();
-        let target_samples = (target_secs * self.sample_rate as f64) as u64;
-
-        if self.is_hvsc_duration && self.total_samples > 0 && target_samples > self.total_samples {
-            return Err(SeekError::InvalidPosition);
-        }
-        if !self.is_hvsc_duration && target_samples > self.max_fallback_samples {
-            return Err(SeekError::InvalidPosition);
-        }
-
-        // Reset emulation state back to start of subtune
-        self.reset_and_init(self.current_subtune);
-        self.elapsed_samples = 0;
-
-        // Fast-forward emulation in frame chunks to reach target timestamp
-        let frames_to_advance =
-            (target_secs * (self.sample_rate as f64 / self.samples_per_tick)) as usize;
-        for _ in 0..frames_to_advance {
-            self.step_frame();
-            // Fast-clock SID oscillator state
-            for _ in 0..self.samples_per_tick as usize {
-                let _ = self.sid.clock();
-            }
-        }
-
-        self.elapsed_samples = target_samples;
-        Ok(target)
+    fn seek(&mut self, _target: Duration) -> Result<Duration, SeekError> {
+        // Real-time 6502 + SID emulation cannot jump without re-emulating every
+        // intermediate CPU cycle, which stalls playback and rendering. Disable
+        // seeking cleanly for SID tunes.
+        Err(SeekError::UnsupportedSeek)
     }
 }
 
@@ -551,9 +528,9 @@ mod tests {
         let samples_vec = samples.unwrap();
         assert_eq!(samples_vec.len(), 2048); // 1024 frames stereo
 
-        // Seek test
+        // Seeking is disabled for SID emulation to prevent 6502 fast-forward stalls
         let seek_res = loaded.backend.seek(Duration::from_secs(1));
-        assert!(seek_res.is_ok());
+        assert!(matches!(seek_res, Err(SeekError::UnsupportedSeek)));
     }
 
     #[test]

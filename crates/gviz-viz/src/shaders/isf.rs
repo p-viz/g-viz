@@ -33,8 +33,66 @@ pub struct IsfPass {
     pub target: Option<String>,
     #[serde(alias = "PERSISTENT", default)]
     pub persistent: bool,
+    #[serde(alias = "FLOAT", default)]
+    pub float: bool,
+    #[serde(alias = "WIDTH", default)]
+    pub width: Option<serde_json::Value>,
+    #[serde(alias = "HEIGHT", default)]
+    pub height: Option<serde_json::Value>,
     #[serde(skip)]
     pub wgsl: Option<String>,
+}
+
+impl IsfPass {
+    /// Resolve `WIDTH` / `HEIGHT` metadata (literal numbers or simple ISF
+    /// `$WIDTH`/`$HEIGHT` expressions) into concrete target dimensions.
+    pub fn resolve_dimensions(&self, full_width: u32, full_height: u32) -> (u32, u32) {
+        let w = eval_isf_dim(self.width.as_ref(), full_width, full_height, full_width);
+        let h = eval_isf_dim(self.height.as_ref(), full_width, full_height, full_height);
+        (w.max(1), h.max(1))
+    }
+}
+
+fn eval_isf_dim(val: Option<&serde_json::Value>, full_w: u32, full_h: u32, default: u32) -> u32 {
+    let Some(v) = val else {
+        return default;
+    };
+    if let Some(n) = v.as_u64() {
+        return (n as u32).max(1);
+    }
+    if let Some(f) = v.as_f64() {
+        return (f.round().max(1.0)) as u32;
+    }
+    let Some(raw) = v.as_str() else {
+        return default;
+    };
+    let mut expr = raw.trim().to_string();
+    for wrapper in ["floor(", "ceil(", "round("] {
+        if expr.starts_with(wrapper) && expr.ends_with(')') {
+            expr = expr[wrapper.len()..expr.len() - 1].trim().to_string();
+        }
+    }
+    expr = expr
+        .replace("$WIDTH", &full_w.to_string())
+        .replace("$HEIGHT", &full_h.to_string());
+    if let Ok(f) = expr.parse::<f64>() {
+        return (f.round().max(1.0)) as u32;
+    }
+    for op in ['/', '*', '+', '-'] {
+        if let Some((lhs, rhs)) = expr.split_once(op)
+            && let (Ok(a), Ok(b)) = (lhs.trim().parse::<f64>(), rhs.trim().parse::<f64>())
+        {
+            let res = match op {
+                '/' if b != 0.0 => a / b,
+                '*' => a * b,
+                '+' => a + b,
+                '-' => a - b,
+                _ => return default,
+            };
+            return (res.round().max(1.0)) as u32;
+        }
+    }
+    default
 }
 
 /// Top-level ISF metadata extracted from SHADERDATA block or standard ISF comment block
@@ -131,6 +189,23 @@ pub fn transpile_isf(source: &str) -> Result<String, String> {
         l_viz::transpile_isf(source).map_err(|e| format!("l-viz ISF transpile failure: {e}"))?;
     if outcome.validated {
         Ok(outcome.wgsl)
+    } else {
+        Err(outcome
+            .error
+            .unwrap_or_else(|| "l-viz ISF emission failed naga validation".to_string()))
+    }
+}
+
+/// Transpile an ISF shader (`.fs`), returning `(final_wgsl, per_pass_wgsls)`.
+///
+/// For single-pass shaders with no `PASSES` block, `per_pass_wgsls` is empty.
+/// For multi-pass shaders, `per_pass_wgsls` contains one validated WGSL module
+/// per entry in `PASSES` (in declaration order).
+pub fn transpile_isf_passes(source: &str) -> Result<(String, Vec<String>), String> {
+    let outcome =
+        l_viz::transpile_isf(source).map_err(|e| format!("l-viz ISF transpile failure: {e}"))?;
+    if outcome.validated {
+        Ok((outcome.wgsl, outcome.passes))
     } else {
         Err(outcome
             .error

@@ -256,6 +256,16 @@ impl VisualEffect for ShaderToyEffect {
             }
         }
 
+        self.uniforms.frame = 0;
+        let buffer_format = if device
+            .features()
+            .contains(wgpu::Features::FLOAT32_FILTERABLE)
+        {
+            wgpu::TextureFormat::Rgba32Float
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
+
         let mut graph = RenderGraph::new();
         self.pass_bind_group_layouts.clear();
         for pass in &self.shadertoy_metadata.passes {
@@ -266,7 +276,20 @@ impl VisualEffect for ShaderToyEffect {
             let output = if is_image {
                 None
             } else {
+                // ShaderToy Buffer A..D are linear floating-point render targets
+                // (never sRGB-encoded), matching WebGL RGBA32F semantics.
+                graph.set_target_spec(
+                    pass.name.clone(),
+                    config.width,
+                    config.height,
+                    buffer_format,
+                );
                 Some(pass.name.clone())
+            };
+            let target_format = if is_image {
+                config.texture_format
+            } else {
+                buffer_format
             };
 
             let mut inputs = Vec::new();
@@ -358,8 +381,10 @@ impl VisualEffect for ShaderToyEffect {
                     module: &fs_module,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: config.texture_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
+                        format: target_format,
+                        // `Rgba32Float` is not blendable in wgpu; `None`
+                        // overwrites directly (equivalent to REPLACE).
+                        blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -422,6 +447,7 @@ impl VisualEffect for ShaderToyEffect {
             0,
             cast_slice(&[self.uniforms]),
         );
+        self.uniforms.frame = self.uniforms.frame.wrapping_add(1);
         queue.write_buffer(
             self.storage_buffer
                 .as_ref()

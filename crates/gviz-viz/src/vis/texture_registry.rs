@@ -7,7 +7,7 @@ static TEXTURE_DATA: LazyLock<HashMap<String, &'static [u8]>> = LazyLock::new(||
     let mut m = HashMap::new();
     macro_rules! tex {
         ($name:expr, $path:expr) => {
-            let bytes = include_bytes!(concat!("../../assets/textures/", $path)) as &[u8];
+            let bytes = include_bytes!(concat!("../../assets/milkdrop/", $path)) as &[u8];
             m.insert($name.to_lowercase(), bytes);
             if let Some(stem) = $name
                 .strip_suffix(".jpg")

@@ -1,6 +1,8 @@
 //! Thread-safe ring-buffer logger (port of VSIUI `src/core/logger.*`).
 
 use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, Once, OnceLock};
 
 /// Maximum retained messages (parity with the C++ `kMaxMessages`).
@@ -58,16 +60,15 @@ impl LogBuffer {
     }
 
     /// Append a message, evicting the oldest beyond `capacity`,
-    /// and mirror it to the terminal like the C++ logger.
+    /// and mirror it to the terminal asynchronously without ever blocking
+    /// the caller (prevents hangs when launched from a desktop shortcut with
+    /// an unread stdout/stderr pipe).
     pub fn push(&self, level: LogLevel, text: &str) {
         let msg = LogMessage {
             level,
             text: text.to_owned(),
         };
-        match level {
-            LogLevel::Error => eprintln!("{}{}", prefix(level), msg.text),
-            _ => println!("{}{}", prefix(level), msg.text),
-        }
+        mirror_to_stdio(level, &msg.text);
 
         let mut queue = self.inner.lock().expect("logger mutex poisoned");
         if queue.len() >= self.capacity {
@@ -107,6 +108,31 @@ impl Default for LogBuffer {
 
 static GLOBAL_BUFFER: OnceLock<LogBuffer> = OnceLock::new();
 static INSTALL_ONCE: Once = Once::new();
+static STDIO_TX: OnceLock<SyncSender<(LogLevel, String)>> = OnceLock::new();
+
+/// Non-blocking stdio mirror: writes happen on a dedicated daemon thread fed by
+/// a bounded channel. If stdout/stderr is connected to an unread OS pipe (common
+/// under desktop launchers), `try_send` drops excess mirror lines instead of
+/// stalling the UI/render thread, and broken-pipe write errors are swallowed.
+fn mirror_to_stdio(level: LogLevel, text: &str) {
+    let tx = STDIO_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(LogLevel, String)>(512);
+        let _ = std::thread::Builder::new()
+            .name("gviz-stdio-log".into())
+            .spawn(move || {
+                let mut out = std::io::stdout();
+                let mut err = std::io::stderr();
+                while let Ok((lvl, line)) = rx.recv() {
+                    let _ = match lvl {
+                        LogLevel::Error => writeln!(err, "{}{}", prefix(lvl), line),
+                        _ => writeln!(out, "{}{}", prefix(lvl), line),
+                    };
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send((level, text.to_owned()));
+}
 
 fn global_buffer() -> &'static LogBuffer {
     GLOBAL_BUFFER.get_or_init(LogBuffer::default)

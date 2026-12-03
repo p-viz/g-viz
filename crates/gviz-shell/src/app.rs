@@ -49,6 +49,10 @@ pub struct UiActions {
     /// Persist beat-cut toggles.
     pub hard_cuts: Option<bool>,
     pub glitch_cuts: Option<bool>,
+    /// Maximum internal render height in pixels (0 = Native).
+    pub max_render_height: Option<u32>,
+    /// ImGui color theme ID.
+    pub theme: Option<String>,
 }
 
 /// UI drawing callback: receives the ImGui frame UI, delta seconds, the
@@ -79,6 +83,8 @@ pub type OnFileDropFn = Box<dyn FnMut(&str)>;
 pub struct KeyActions {
     /// Exit the main loop.
     pub quit: bool,
+    /// Toggle borderless fullscreen on the SDL window.
+    pub toggle_fullscreen: bool,
 }
 
 /// Keyboard hook: invoked for key presses (including held-key repeats) while
@@ -167,7 +173,7 @@ impl<S: Stage> Application<S> {
         // SAFETY: `window` outlives the platform backend by field drop order.
         #[allow(unsafe_op_in_unsafe_fn)]
         let imgui_ctx = || -> Result<(Context, Sdl3PlatformBackend, WgpuRenderer), ui::UiError> {
-            let mut ctx = ui::create_context(scale);
+            let mut ctx = ui::create_context_with_theme(scale, &config.theme);
             let platform = unsafe { ui::init_platform(&mut ctx, &window) }?;
             let wgpu_renderer = ui::init_renderer(
                 renderer.device_clone(),
@@ -214,6 +220,13 @@ impl<S: Stage> Application<S> {
         self.on_key = Some(f);
     }
 
+    /// Apply an RGBA8 window/taskbar icon to the SDL3 window.
+    pub fn set_window_icon_rgba(&mut self, rgba: &[u8], width: u32, height: u32) {
+        if let Some(window) = self.window.as_mut() {
+            win::set_window_icon_rgba(window, rgba, width, height);
+        }
+    }
+
     /// Main loop: poll events → skip when occluded → resize → update →
     /// render → pace.
     pub fn run(&mut self) -> Result<(), anyhow::Error> {
@@ -252,9 +265,21 @@ impl<S: Stage> Application<S> {
                         .as_ref()
                         .is_some_and(|ctx| ctx.io().want_capture_keyboard())
                     && let Some(hook) = self.on_key.as_mut()
-                    && hook(code, keymod, repeat).quit
                 {
-                    return Ok(());
+                    let ka = hook(code, keymod, repeat);
+                    if ka.quit {
+                        return Ok(());
+                    }
+                    if ka.toggle_fullscreen
+                        && let Some(window) = self.window.as_mut()
+                    {
+                        let is_fs = (window.window_flags().0
+                            & sdl3::sys::video::SDL_WINDOW_FULLSCREEN.0)
+                            != 0;
+                        if let Err(e) = window.set_fullscreen(!is_fs) {
+                            logger::warning(format!("Fullscreen toggle failed: {e}"));
+                        }
+                    }
                 }
                 if let Event::DropFile { filename, .. } = event
                     && let Some(cb) = self.on_file_drop.as_mut()
@@ -366,7 +391,9 @@ impl<S: Stage> Application<S> {
                 || actions.preset_dir.is_some()
                 || actions.dev_mode.is_some()
                 || actions.hard_cuts.is_some()
-                || actions.glitch_cuts.is_some();
+                || actions.glitch_cuts.is_some()
+                || actions.max_render_height.is_some()
+                || actions.theme.is_some();
             if let Some(mode) = actions.vsync_mode {
                 config.vsync_mode = mode;
                 renderer.set_present_mode(PresentMode::from_config(mode));
@@ -394,6 +421,13 @@ impl<S: Stage> Application<S> {
             }
             if let Some(v) = actions.glitch_cuts {
                 config.glitch_cuts = v;
+            }
+            if let Some(h) = actions.max_render_height {
+                config.max_render_height = h;
+            }
+            if let Some(ref theme_id) = actions.theme {
+                config.theme = theme_id.clone();
+                ui::apply_theme_colors(imgui, ui::theme_by_id(theme_id));
             }
             if config_dirty && let Some(queue) = task_queue.as_ref() {
                 let snapshot = config.clone();
