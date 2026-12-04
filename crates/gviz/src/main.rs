@@ -505,48 +505,51 @@ fn main() -> Result<()> {
     );
 
     let stage_links = shared.links();
-    let stage_factory = Box::new(move |device, queue, format, size, config: &Config| {
-        let preset_dir = PRESET_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .unwrap_or_else(|| config.preset_dir.clone());
-        let interval = gviz_shell::config::clamp_preset_interval(
-            INTERVAL_OVERRIDE
+    let stage_factory = Box::new(
+        move |device, queue, backend, format, size, config: &Config| {
+            let preset_dir = PRESET_DIR_OVERRIDE
                 .get()
-                .copied()
-                .unwrap_or(config.preset_interval),
-        );
-        let transition_speed = parse_transition_speed(
-            TRANSITION_OVERRIDE
-                .get()
-                .map(|s| s.as_str())
-                .unwrap_or(&config.transition_speed),
-        );
-        // Seed the live-tuning channel with the persisted defaults.
-        if let Ok(mut settings) = stage_links.settings.lock() {
-            settings.sensitivity = config.sensitivity;
-            settings.preset_interval_secs = interval;
-            settings.transition_speed = transition_speed.clone();
-            settings.max_render_height = config.max_render_height;
-        }
-        Ok(VizStage::new(
-            device,
-            queue,
-            format,
-            size,
-            gviz_viz::stage::VizConfig {
-                sensitivity: config.sensitivity,
-                preset_dir: std::path::PathBuf::from(preset_dir),
-                dev_mode: config.dev_mode,
-                preset_interval_secs: interval,
-                transition_speed,
-                hard_cuts: *HARD_CUTS_OVERRIDE.get().unwrap_or(&config.hard_cuts),
-                glitch_cuts: *GLITCH_CUTS_OVERRIDE.get().unwrap_or(&config.glitch_cuts),
-                max_render_height: config.max_render_height,
-            },
-            stage_links,
-        ))
-    });
+                .cloned()
+                .unwrap_or_else(|| config.preset_dir.clone());
+            let interval = gviz_shell::config::clamp_preset_interval(
+                INTERVAL_OVERRIDE
+                    .get()
+                    .copied()
+                    .unwrap_or(config.preset_interval),
+            );
+            let transition_speed = parse_transition_speed(
+                TRANSITION_OVERRIDE
+                    .get()
+                    .map(|s| s.as_str())
+                    .unwrap_or(&config.transition_speed),
+            );
+            // Seed the live-tuning channel with the persisted defaults.
+            if let Ok(mut settings) = stage_links.settings.lock() {
+                settings.sensitivity = config.sensitivity;
+                settings.preset_interval_secs = interval;
+                settings.transition_speed = transition_speed.clone();
+                settings.max_render_height = config.max_render_height;
+            }
+            Ok(VizStage::new(
+                device,
+                queue,
+                backend,
+                format,
+                size,
+                gviz_viz::stage::VizConfig {
+                    sensitivity: config.sensitivity,
+                    preset_dir: std::path::PathBuf::from(preset_dir),
+                    dev_mode: config.dev_mode,
+                    preset_interval_secs: interval,
+                    transition_speed,
+                    hard_cuts: *HARD_CUTS_OVERRIDE.get().unwrap_or(&config.hard_cuts),
+                    glitch_cuts: *GLITCH_CUTS_OVERRIDE.get().unwrap_or(&config.glitch_cuts),
+                    max_render_height: config.max_render_height,
+                },
+                stage_links,
+            ))
+        },
+    );
 
     // Files dropped onto the window load immediately (as a one-track queue).
     let drop_shared = shared.clone();

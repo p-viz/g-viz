@@ -78,6 +78,40 @@ cargo fmt --all -- --check
 
 On Windows, the cargo-built `SDL3.dll` is placed next to the `g-viz.exe` binary by the `sdl3` build script automatically.
 
+### WSL3 / WSLg Support
+
+`g-viz` runs on WSL3/WSLg with native dialogs, audio playback/mic capture, and hardware GPU acceleration via Mesa's `d3d12` OpenGL driver:
+
+- **File/folder dialogs:** `rfd` uses XDG Desktop Portal with a `zenity` fallback. Minimal Ubuntu WSL images ship neither — install `zenity` (lightest) or `xdg-desktop-portal` + `xdg-desktop-portal-gtk`:
+  ```bash
+  sudo apt install zenity
+  ```
+  (`--media` and `--presets` CLI flags also work without a dialog backend.)
+- **GPU acceleration:** Stock Ubuntu `mesa-vulkan-drivers` does not include a hardware Vulkan ICD for WSL (so Vulkan falls back to `llvmpipe`). Launch with Mesa's D3D12 driver to use your host GPU via OpenGL/GLES:
+  ```bash
+  GALLIUM_DRIVER=d3d12 ./target/release/g-viz --presets ../p-viz-preset-pack
+  ```
+  (You can also pass `WGPU_BACKEND=gl` explicitly.) Add your user to `video` and `render` (`sudo usermod -aG video,render $USER`, then `wsl --shutdown` from Windows) to silence `/dev/dri` permission warnings. Because OpenGL shares a single context lock across threads, background prefetch runs CPU-only on `Backend::Gl` and GL pipeline compilation runs on the main thread — heavy MilkDrop presets may show a brief micro-pause right before a transition.
+- **Audio playback & mic capture:** `cpal` uses ALSA on Linux. Route ALSA `default` to WSLg's PulseAudio server (`PULSE_SERVER=unix:/mnt/wslg/PulseServer`) rather than a local PipeWire `Dummy Output`:
+  ```bash
+  sudo apt remove pipewire-alsa   # if installed — prevents ALSA routing to PipeWire Dummy Output
+  sudo apt install libasound2-plugins pulseaudio-utils
+  ```
+  Create `~/.asoundrc` if ALSA has no `default` PCM:
+  ```alsa
+  pcm.!default {
+      type pulse
+      hint {
+          show on
+          description "Default ALSA Output (currently PulseAudio Sound Server)"
+      }
+  }
+  ctl.!default {
+      type pulse
+  }
+  ```
+- **Loopback audio:** Windows host system audio loopback is not bridged into WSLg. Use file playback or `Mic` input in WSL, or run `g-viz` natively on Windows/Linux for system loopback.
+
 ## Presets
 
 The community preset corpus lives in the separate [p-viz-preset-pack](https://github.com/p-viz/p-viz-preset-pack) repository — clone it and point `g-viz` at it via `--presets` or the Presets folder browser:

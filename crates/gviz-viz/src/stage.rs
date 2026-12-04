@@ -353,6 +353,7 @@ pub struct VizStage {
     glitch_effect: Option<Box<dyn VisualEffect>>,
     links: StageLinks,
     pending_transition: Option<PendingTransition>,
+    background_gpu_compile: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -380,11 +381,13 @@ impl VizStage {
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
+        backend: wgpu::Backend,
         format: wgpu::TextureFormat,
         size: (u32, u32),
         cfg: VizConfig,
         links: StageLinks,
     ) -> Self {
+        let background_gpu_compile = backend != wgpu::Backend::Gl;
         let sensitivity = cfg.sensitivity;
         let preset_dir = cfg.preset_dir.clone();
         let dev_mode = cfg.dev_mode;
@@ -446,6 +449,7 @@ impl VizStage {
         let registry = Arc::new(Mutex::new(Some(Self::build_registry(
             &preset_dir,
             dev_mode,
+            background_gpu_compile,
         ))));
 
         // Dev mode: watch the preset tree and recompile on change.
@@ -521,6 +525,7 @@ impl VizStage {
             glitch_effect,
             links,
             pending_transition: None,
+            background_gpu_compile,
         };
 
         // Warm the first preset and sync the preset-state totals.
@@ -549,11 +554,16 @@ impl VizStage {
     ///
     /// "decrunching" is deliberately not registered as a preset — like
     /// t-viz, it is beat-cut infrastructure only.
-    fn build_registry(preset_dir: &Path, dev_mode: bool) -> EffectRegistry {
+    fn build_registry(
+        preset_dir: &Path,
+        dev_mode: bool,
+        background_gpu_compile: bool,
+    ) -> EffectRegistry {
         let mut registry = EffectRegistry::new();
         registry.register_builtin("Equaliser Bars", PresetSource::BuiltInEqualiser);
         registry.register_builtin("Spectrogram", PresetSource::BuiltInSpectrogram);
         registry.set_dev_mode(dev_mode);
+        registry.set_background_gpu_compile(background_gpu_compile);
 
         let discovered = discover_shaders_with_check(preset_dir);
         if discovered.is_empty() {
@@ -656,7 +666,7 @@ impl VizStage {
     }
 
     fn is_effect_cached(&self, index: usize) -> bool {
-        self.registry_owned(|reg| reg.is_cached(index))
+        self.registry_owned(|reg| reg.is_ready_for_switch(index))
     }
 
     fn has_pending_transition(&self) -> bool {
@@ -667,15 +677,15 @@ impl VizStage {
         let Some(pending) = self.pending_transition.clone() else {
             return false;
         };
-        let (cached, in_flight) = self.registry_owned(|reg| {
+        let (ready, in_flight) = self.registry_owned(|reg| {
             (
-                reg.is_cached(pending.new_effect_index),
+                reg.is_ready_for_switch(pending.new_effect_index),
                 reg.is_in_flight(pending.new_effect_index),
             )
         });
-        if !cached {
+        if !ready {
             if !in_flight {
-                // Background prefetch completed but failed (not in cache and not in flight):
+                // Background prefetch completed but failed (not ready and not in flight):
                 // cancel pending transition, advance past the broken preset, and reset timer for next auto-advance.
                 gviz_shell::logger::warning(format!(
                     "Deferred transition to {} aborted (compile failed in background); skipping to next preset",
@@ -689,10 +699,41 @@ impl VizStage {
             return false;
         }
         self.pending_transition = None;
-        self.preset_state.current_preset = pending.new_effect_index;
-        self.preset_state.last_preset_advance = Instant::now();
         let config = self.render_config();
         let device = Arc::clone(&self.device);
+        let compile_res = {
+            let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reg) = guard.as_mut() {
+                match reg.get_or_compile_effect(pending.new_effect_index, &device, &config) {
+                    Ok(e) => {
+                        let new_mp = e.is_multi_pass();
+                        let old_mp = reg
+                            .get_or_compile_effect(pending.old_effect_index, &device, &config)
+                            .map(|e| e.is_multi_pass())
+                            .unwrap_or(false);
+                        Ok((new_mp, old_mp))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Ok((false, false))
+            }
+        };
+        let (new_is_multi_pass, old_is_multi_pass) = match compile_res {
+            Ok(flags) => flags,
+            Err(e) => {
+                gviz_shell::logger::warning(format!(
+                    "Deferred transition to {} aborted (GPU compile failed: {e}); skipping to next preset",
+                    pending.new_effect_index
+                ));
+                self.preset_state.cycle_preset_with_shuffle();
+                self.preset_state.last_preset_advance = Instant::now();
+                self.prefetch_neighbors();
+                return false;
+            }
+        };
+        self.preset_state.current_preset = pending.new_effect_index;
+        self.preset_state.last_preset_advance = Instant::now();
         let mut t = TransitionState::begin(
             &self.device,
             &config,
@@ -703,16 +744,8 @@ impl VizStage {
             pending.duration,
             pending.mode,
         );
-        let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reg) = guard.as_mut() {
-            if let Ok(e) = reg.get_or_compile_effect(pending.new_effect_index, &device, &config) {
-                t.new_is_multi_pass = e.is_multi_pass();
-            }
-            if let Ok(e) = reg.get_or_compile_effect(pending.old_effect_index, &device, &config) {
-                t.old_is_multi_pass = e.is_multi_pass();
-            }
-        }
-        drop(guard);
+        t.new_is_multi_pass = new_is_multi_pass;
+        t.old_is_multi_pass = old_is_multi_pass;
         self.transition = Some(t);
         self.prefetch_neighbors();
         gviz_shell::logger::info(format!(
@@ -841,8 +874,11 @@ impl VizStage {
     fn set_preset_root(&mut self, dir: PathBuf) {
         let active_name = self.registry_owned(|reg| reg.active_name().to_string());
         self.preset_dir = dir.clone();
-        *self.registry.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Self::build_registry(&dir, self.dev_mode));
+        *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Self::build_registry(
+            &dir,
+            self.dev_mode,
+            self.background_gpu_compile,
+        ));
         self.sync_preset_totals();
 
         let target =
@@ -995,12 +1031,42 @@ impl VizStage {
             return;
         }
 
-        // Target cached or same index — start crossfade immediately.
+        // Target ready or same index — compile GPU pipeline (if CPU-only prefetched on GL)
+        // before starting the crossfade so broken shaders abort cleanly.
         self.pending_transition = None;
+        let config = self.render_config();
+        let device = Arc::clone(&self.device);
+        let compile_res = {
+            let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reg) = guard.as_mut() {
+                match reg.get_or_compile_effect(idx, &device, &config) {
+                    Ok(e) => {
+                        let new_mp = e.is_multi_pass();
+                        let old_mp = reg
+                            .get_or_compile_effect(old, &device, &config)
+                            .map(|e| e.is_multi_pass())
+                            .unwrap_or(false);
+                        Ok((new_mp, old_mp))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Ok((false, false))
+            }
+        };
+        let (new_is_multi_pass, old_is_multi_pass) = match compile_res {
+            Ok(flags) => flags,
+            Err(e) => {
+                gviz_shell::logger::error(format!(
+                    "Transition to preset {idx} aborted (compile failed: {e}); staying on {old}"
+                ));
+                return;
+            }
+        };
+
         self.preset_state.current_preset = idx;
         self.preset_state.last_preset_advance = Instant::now();
 
-        let config = self.render_config();
         let duration_s = self.transition_speed.transition_duration_ms() / 1000.0;
         let mode = rand::random::<u32>() % 8;
         let mut t = TransitionState::begin(
@@ -1013,17 +1079,8 @@ impl VizStage {
             duration_s,
             mode,
         );
-        let device = Arc::clone(&self.device);
-        let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reg) = guard.as_mut() {
-            if let Ok(e) = reg.get_or_compile_effect(t.new_effect_index, &device, &config) {
-                t.new_is_multi_pass = e.is_multi_pass();
-            }
-            if let Ok(e) = reg.get_or_compile_effect(t.old_effect_index, &device, &config) {
-                t.old_is_multi_pass = e.is_multi_pass();
-            }
-        }
-        drop(guard);
+        t.new_is_multi_pass = new_is_multi_pass;
+        t.old_is_multi_pass = old_is_multi_pass;
         gviz_shell::logger::info(format!(
             "Transition: '{}' -> '{}' ({duration_s:.2}s, mode {mode})",
             self.registry_owned(|reg| reg.presets[old % reg.presets.len()].name.clone()),
@@ -1880,9 +1937,15 @@ impl Stage for VizStage {
             }
         }
 
-        // ---- Composite into the swapchain: fast GPU copy at native size,
-        // or bilinear fullscreen blit when a render resolution cap is active.
-        if self.width == swapchain_target.width() && self.height == swapchain_target.height() {
+        // ---- Composite into the swapchain: fast GPU copy at native size when
+        // supported, or bilinear fullscreen blit when capped or on backends
+        // (e.g. GLES) whose swapchain does not support COPY_DST.
+        if self.width == swapchain_target.width()
+            && self.height == swapchain_target.height()
+            && swapchain_target
+                .usage()
+                .contains(wgpu::TextureUsages::COPY_DST)
+        {
             encoder.copy_texture_to_texture(
                 self.scene_target.texture.as_image_copy(),
                 swapchain_target.as_image_copy(),
