@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 //! g-viz application entry point.
 //!
 //! Wires the shell's window/ImGui loop to the visualization stage and draws
@@ -1126,7 +1131,7 @@ fn draw_media_presets_window(
                     let shared_list_h = (avail_y - presets_chrome).max(180.0);
                     let queue_h = (shared_list_h * 0.45).max(90.0);
                     ui.list_box_config("##queue")
-                        .size([0.0, queue_h])
+                        .size([avail_w, queue_h])
                         .build(ui, || {
                             for (i, track) in status.playlist.iter().enumerate() {
                                 let label = format!(
@@ -1229,7 +1234,7 @@ fn draw_media_presets_window(
                 };
             let presets_h = (ui.content_region_avail()[1] - footer_h).max(90.0);
             ui.list_box_config("##presets")
-                .size([0.0, presets_h])
+                .size([avail_w, presets_h])
                 .build(ui, || {
                     for (i, name) in status.preset_names.iter().enumerate() {
                         let clicked = ui
