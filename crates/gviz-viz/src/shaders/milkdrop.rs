@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// Built-in MilkDrop texture-pack texture names. All map to `sampler_texpack`
 /// in the GLSL preamble and to binding 22-23 in the GPU bind group. At preset
@@ -94,12 +95,67 @@ pub const TEXPACK_NAMES: &[&str] = &[
     "winamp_woofer",
 ];
 
-/// Scan the preset's warp/composite/per-pixel source strings for
-/// `sampler_<name>` references that resolve to a built-in texture-pack name.
-/// Returns the first match — most presets reference at most one texpack
-/// texture per pass, and there's only one binding slot. Returns `None` if
-/// no texpack texture is referenced (the bind group then falls back to the
-/// dummy texture).
+static CUSTOM_SAMPLER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\bsampler(?:_fw|_fc|_bw|_bc|_pw|_pc)?_([A-Za-z0-9_]+)\b")
+        .expect("valid custom sampler regex")
+});
+
+fn strip_hlsl_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            // Preserve valid UTF-8 characters.
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_builtin_or_ignored_sampler(stem: &str) -> bool {
+    let lower = stem.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "main"
+            | "worms"
+            | "audio"
+            | "noise_lq"
+            | "noise_mq"
+            | "noise_hq"
+            | "noisevol_lq"
+            | "noisevol_hq"
+            | "blur1"
+            | "blur2"
+            | "blur3"
+            | "state"
+            | "texpack"
+            | "comparison"
+    ) || lower.starts_with("rand")
+        || lower.starts_with("sampler_")
+}
+
+/// Scan the preset's warp/composite source strings for any custom
+/// `sampler_<name>` reference (built-in texture pack OR external disk texture),
+/// excluding MilkDrop's built-in samplers (`main`, `noise_*`, `blur*`, `rand*`,
+/// `audio`, `worms`) and HLSL's `sampler_state` keyword.
+///
+/// Returns the first match — there is currently one `sampler_texpack` binding
+/// slot (bindings 22-23). Returns `None` if no custom texture is referenced
+/// (the bind group then falls back to the 1×1 dummy texture).
 pub fn detect_texpack_texture(preset: &MilkDropPreset) -> Option<String> {
     let mut sources: Vec<&str> = Vec::new();
     if let Some(ref w) = preset.warp_shader {
@@ -108,41 +164,24 @@ pub fn detect_texpack_texture(preset: &MilkDropPreset) -> Option<String> {
     if let Some(ref c) = preset.composite_shader {
         sources.push(c.as_str());
     }
-    // per_pixel_eqs are HLSL-style per-pixel math; we don't transpile them
-    // through tex2D in the current path (per-pixel runs as a small fragment
-    // shader with no texture pack references), so omit.
-
-    for name in TEXPACK_NAMES {
-        // Match `sampler_<name>` or `sampler_fw_<name>` or `sampler_fc_<name>` etc.
-        // preceded by a word boundary so we don't catch e.g. `mysampler_lichen`.
-        let pattern = format!(
-            r"\bsampler(?:_fw|_fc|_bw|_bc|_pw|_pc)?_{}\b",
-            regex::escape(name)
-        );
-        if let Ok(re) = regex::Regex::new(&pattern) {
-            for source in &sources {
-                if re.is_match(source) {
-                    return Some((*name).to_string());
-                }
-            }
-        }
-    }
-    None
+    detect_texpack_texture_in_sources(&sources)
 }
 
 /// Like [`detect_texpack_texture`] but takes the source strings directly.
 /// Useful for callers that don't have a parsed preset (e.g. tests).
 pub fn detect_texpack_texture_in_sources(sources: &[&str]) -> Option<String> {
-    for name in TEXPACK_NAMES {
-        let pattern = format!(
-            r"\bsampler(?:_fw|_fc|_bw|_bc|_pw|_pc)?_{}\b",
-            regex::escape(name)
-        );
-        if let Ok(re) = regex::Regex::new(&pattern) {
-            for source in sources {
-                if re.is_match(source) {
-                    return Some((*name).to_string());
-                }
+    for source in sources {
+        let cleaned = strip_hlsl_comments(source);
+        for caps in CUSTOM_SAMPLER_RE.captures_iter(&cleaned) {
+            let full = caps.get(0).unwrap();
+            let rest = cleaned[full.end()..].trim_start();
+            // Function-call syntax like `sampler_foo(...)` is not a texture sampler.
+            if rest.starts_with('(') {
+                continue;
+            }
+            let stem = caps.get(1).unwrap().as_str();
+            if !is_builtin_or_ignored_sampler(stem) {
+                return Some(stem.to_string());
             }
         }
     }
@@ -511,10 +550,29 @@ mod tests {
 
     #[test]
     fn test_detect_texpack_texture_word_boundary() {
-        // Substring matches should NOT trigger — only word-boundary matches.
-        // `sampler_my_lichen` contains `lichen` as a substring but not at
-        // a word boundary, so detection should return None.
+        // Function call syntax and non-word-boundary prefixes should NOT trigger.
         let sources = &["float x = sampler_my_lichen(uv_in);"];
+        assert_eq!(detect_texpack_texture_in_sources(sources), None);
+        let sources2 = &["ret = tex2D(mysampler_lichen, uv_in);"];
+        assert_eq!(detect_texpack_texture_in_sources(sources2), None);
+    }
+
+    #[test]
+    fn test_detect_texpack_texture_external_arbitrary_name() {
+        // Arbitrary external texture names not in TEXPACK_NAMES are detected.
+        let sources = &["sampler sampler_fw_Coalpano;\nret = tex2D(sampler_fw_Coalpano, uv);"];
+        assert_eq!(
+            detect_texpack_texture_in_sources(sources),
+            Some("Coalpano".to_string())
+        );
+    }
+
+    #[test]
+    fn test_detect_texpack_texture_ignores_sampler_state_and_comments() {
+        let sources = &["// sampler sampler_commented_out;\n\
+             /* sampler sampler_block_comment; */\n\
+             sampler sampler_main = sampler_state { Filter = MIN_MAG_LINEAR; };\n\
+             ret = tex2D(sampler_rand00, uv) + tex2D(sampler_pc_blur2, uv);"];
         assert_eq!(detect_texpack_texture_in_sources(sources), None);
     }
     #[test]

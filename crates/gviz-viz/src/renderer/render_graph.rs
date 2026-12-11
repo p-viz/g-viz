@@ -155,7 +155,8 @@ impl RenderGraph {
                     format: tex_fmt,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC,
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
                 let tex_b = device.create_texture(&wgpu::TextureDescriptor {
@@ -171,7 +172,8 @@ impl RenderGraph {
                     format: tex_fmt,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC,
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
                 let view_a = tex_a.create_view(&wgpu::TextureViewDescriptor::default());

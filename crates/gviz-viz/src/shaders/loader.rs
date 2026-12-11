@@ -866,6 +866,7 @@ fn build_dynamic_effect(
                 e.set_geometry_state_init(shader_source.cached_geometry_state_init.clone());
             }
         }
+        e.set_texpack_preset_dir(shader_source.path.parent().map(|p| p.to_path_buf()));
         if let Some(name) = texpack_texture {
             e.set_texpack_texture_name(Some(name));
         }

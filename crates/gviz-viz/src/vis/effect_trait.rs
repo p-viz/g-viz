@@ -71,6 +71,17 @@ pub trait VisualEffect: Send {
     /// Render blur chain for MilkDrop effects (blur1/2/3). Default no-op.
     fn render_blurs(&self, _encoder: &mut wgpu::CommandEncoder, _device: &wgpu::Device) {}
 
+    /// One-shot seed of this effect's internal feedback buffer from the
+    /// outgoing preset's rendered frame (MilkDrop2/projectM parity on preset
+    /// entry without sharing a mutable global framebuffer across crossfades).
+    fn seed_feedback_from(
+        &self,
+        _encoder: &mut wgpu::CommandEncoder,
+        _device: &wgpu::Device,
+        _source: &wgpu::Texture,
+    ) {
+    }
+
     /// Query the shader type label for this effect (e.g. "ISF", "MilkDrop", "ShaderToy", "WGSL", "Preset").
     fn shader_type(&self) -> &'static str {
         "Preset"

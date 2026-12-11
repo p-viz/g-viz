@@ -159,6 +159,9 @@ struct TransitionState {
     old_is_multi_pass: bool,
     new_is_multi_pass: bool,
     transition_mode: u32,
+    /// True once the incoming MilkDrop preset's feedback buffer has been
+    /// one-shot seeded from `old_texture` on the first transition frame.
+    feedback_seeded: bool,
 }
 
 impl TransitionState {
@@ -173,7 +176,9 @@ impl TransitionState {
         duration: f32,
         mode: u32,
     ) -> Self {
-        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC;
         let make = |label| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -238,6 +243,7 @@ impl TransitionState {
             old_is_multi_pass: false,
             new_is_multi_pass: false,
             transition_mode: mode,
+            feedback_seeded: false,
         }
     }
 
@@ -354,6 +360,9 @@ pub struct VizStage {
     links: StageLinks,
     pending_transition: Option<PendingTransition>,
     background_gpu_compile: bool,
+    /// Set on instant (non-crossfaded) preset switches so the incoming MilkDrop
+    /// effect gets a one-shot feedback seed from the outgoing `scene_target`.
+    pending_feedback_seed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -533,6 +542,7 @@ impl VizStage {
             links,
             pending_transition: None,
             background_gpu_compile,
+            pending_feedback_seed: false,
         };
 
         // Warm the first preset and sync the preset-state totals.
@@ -1014,9 +1024,13 @@ impl VizStage {
                 self.registry_owned(|reg| reg.activate(old));
                 return;
             }
+            let had_prev_frame = self.last_successful_index.is_some();
             self.last_successful_index = Some(idx);
             self.preset_state.current_preset = idx;
             self.preset_state.last_preset_advance = Instant::now();
+            if had_prev_frame {
+                self.pending_feedback_seed = true;
+            }
             return;
         }
 
@@ -1667,6 +1681,7 @@ impl Stage for VizStage {
                 let old_index = t.old_effect_index;
                 let new_index = t.new_effect_index;
 
+                #[allow(clippy::too_many_arguments)]
                 fn render_into(
                     encoder: &mut wgpu::CommandEncoder,
                     stage: &VizStage,
@@ -1675,6 +1690,7 @@ impl Stage for VizStage {
                     failure_key: &mut Option<String>,
                     index: usize,
                     target_view: &wgpu::TextureView,
+                    seed_source: Option<&wgpu::Texture>,
                 ) -> bool {
                     // Compile the requested index explicitly (the registry's
                     // active index is the crossfade target, not necessarily
@@ -1711,6 +1727,9 @@ impl Stage for VizStage {
                         &stage.feedback_target.view,
                         &stage.intermediate_target.view,
                     );
+                    if let Some(src) = seed_source {
+                        effect.seed_feedback_from(encoder, &stage.device, src);
+                    }
                     if let Some(graph) = effect.render_graph() {
                         let external_textures = [("audio".to_string(), &stage.audio_texture.view)];
                         graph.execute_with_callback(
@@ -1742,7 +1761,13 @@ impl Stage for VizStage {
                     &mut failure_key,
                     old_index,
                     &t.old_view,
+                    None,
                 );
+                let seed_src = if !t.feedback_seeded {
+                    Some(&t.old_texture)
+                } else {
+                    None
+                };
                 let new_ok = old_ok
                     && render_into(
                         encoder,
@@ -1752,7 +1777,11 @@ impl Stage for VizStage {
                         &mut failure_key,
                         new_index,
                         &t.new_view,
+                        seed_src,
                     );
+                if new_ok {
+                    t.feedback_seeded = true;
+                }
 
                 if old_ok && new_ok {
                     let uniforms = crate::renderer::TransitionUniforms::new(
@@ -1885,6 +1914,14 @@ impl Stage for VizStage {
                         &self.feedback_target.view,
                         &self.intermediate_target.view,
                     );
+                    if self.pending_feedback_seed {
+                        self.pending_feedback_seed = false;
+                        effect.seed_feedback_from(
+                            encoder,
+                            &self.device,
+                            &self.scene_target.texture,
+                        );
+                    }
                     if let Some(graph) = effect.render_graph() {
                         let external_textures = [("audio".to_string(), at_view)];
                         graph.execute_with_callback(

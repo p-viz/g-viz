@@ -1309,6 +1309,17 @@ impl VisualEffect for DynamicEffect {
             e.render_blurs(encoder, device);
         }
     }
+
+    fn seed_feedback_from(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        source: &wgpu::Texture,
+    ) {
+        if let DynamicEffect::MilkDrop(e) = self {
+            e.seed_feedback_from(encoder, device, source);
+        }
+    }
 }
 
 impl From<WgslEffect> for DynamicEffect {

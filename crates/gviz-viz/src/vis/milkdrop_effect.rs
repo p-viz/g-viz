@@ -66,6 +66,7 @@ pub fn clear_all_static_caches() {
     *SHARED_RAND_TEXTURES
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    crate::vis::texture_registry::TextureRegistry::clear_static_cache();
 }
 
 /// Baked custom-wave draw structure (flip mode).
@@ -175,9 +176,12 @@ pub struct MilkDropEffect {
     /// validates for presets that don't reference any texpack texture (the
     /// dummy view is bound in that case).
     texpack_texture_view: Option<wgpu::TextureView>,
-    /// Shared texture registry — caches loaded texpack textures across presets
-    /// so we don't re-decode/re-upload the same JPG when cycling.
-    texture_registry: crate::vis::texture_registry::TextureRegistry,
+    /// Directory containing the `.milk` preset file, used to resolve external
+    /// MilkDrop textures (next to the preset or in `../textures`) when a
+    /// referenced texture isn't in the built-in pack.
+    texpack_preset_dir: Option<std::path::PathBuf>,
+    /// Cache key in the shared `TextureRegistry` for deferred pixel upload.
+    texpack_cache_key: Option<String>,
     /// P1 per-frame compute module (RENDER-CONTRACT 2.1). `Some` when the
     /// preset has per-frame equations and codegen succeeded. Dispatch is
     /// the default path (post 2026-08-27); the CPU engine is retained only
@@ -603,7 +607,8 @@ impl MilkDropEffect {
             geom_consts_buffer: None,
             texpack_texture_name: None,
             texpack_texture_view: None,
-            texture_registry: crate::vis::texture_registry::TextureRegistry::new(),
+            texpack_preset_dir: None,
+            texpack_cache_key: None,
             per_frame_compute_wgsl: None,
             per_frame_compute_pipeline: None,
             per_frame_bind_group: None,
@@ -780,6 +785,13 @@ impl MilkDropEffect {
     /// emission canonicalizes the sampler name away.
     pub fn set_texpack_texture_name(&mut self, name: Option<String>) {
         self.texpack_texture_name = name;
+    }
+
+    /// Set the directory containing the `.milk` preset file so external
+    /// textures next to the preset or in `../textures` can be resolved at
+    /// `init()` time when not found in the built-in texture pack.
+    pub fn set_texpack_preset_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.texpack_preset_dir = dir;
     }
 
     /// GPU texture view for the texture-pack texture loaded for this preset.
@@ -1961,13 +1973,15 @@ impl VisualEffect for MilkDropEffect {
         let detected_name = self.texpack_texture_name.clone().or_else(|| {
             crate::shaders::milkdrop::detect_texpack_texture_in_sources(&texpack_sources_ref)
         });
-        if let Some(ref name) = detected_name.clone() {
-            if let Some(view) = self.texture_registry.ensure_loaded_view_only(name) {
-                self.texpack_texture_view = Some(view);
-            } else if let Some(view) = self
-                .texture_registry
-                .create_empty_texpack_texture(name, device)
+        if let Some(ref name) = detected_name {
+            if let Some((cache_key, view)) =
+                crate::vis::texture_registry::TextureRegistry::allocate_or_get_shared(
+                    device,
+                    name,
+                    self.texpack_preset_dir.as_deref(),
+                )
             {
+                self.texpack_cache_key = Some(cache_key);
                 self.texpack_texture_view = Some(view);
             }
             tracing::debug!(
@@ -2190,11 +2204,10 @@ impl VisualEffect for MilkDropEffect {
         // since init() — this just fills in the actual pixels. After upload,
         // the bind group will pick up the now-populated texture on the next
         // recreate_milkdrop_bind_groups() call (triggered by bind_textures()).
-        if let Some(ref name) = self.texpack_texture_name
+        if let Some(ref cache_key) = self.texpack_cache_key
             && self.texpack_texture_view.is_some()
         {
-            self.texture_registry
-                .upload_pending_texpack_texture(name, queue);
+            crate::vis::texture_registry::TextureRegistry::upload_pending_shared(cache_key, queue);
         }
 
         if !self.noise_initialized {
@@ -2939,6 +2952,36 @@ impl VisualEffect for MilkDropEffect {
             pass.draw(0..3, 0..1);
         }
     }
+
+    fn seed_feedback_from(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        source: &wgpu::Texture,
+    ) {
+        let Some((tex_a, tex_b)) = self.render_graph.feedback_textures.get("feedback") else {
+            return;
+        };
+        let mut copied = false;
+        for dst in [tex_a, tex_b] {
+            if source.width() == dst.width()
+                && source.height() == dst.height()
+                && source.format() == dst.format()
+            {
+                encoder.copy_texture_to_texture(
+                    source.as_image_copy(),
+                    dst.as_image_copy(),
+                    dst.size(),
+                );
+                copied = true;
+            }
+        }
+        if copied {
+            // Pre-populate blur1/2/3 from the seeded feedback texture so even
+            // frame-1 warp shaders reading GetBlur* see the seeded state.
+            self.render_blurs(encoder, device);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3329,5 +3372,123 @@ mod tests {
             "geometry vertex buffer must hold the full MAX_GEOM_VERTICES stream"
         );
         assert!(buf.usage().contains(wgpu::BufferUsages::VERTEX));
+    }
+
+    #[test]
+    fn seed_feedback_from_populates_feedback_textures() {
+        let Some((mut effect, device, queue)) = device_effect() else {
+            return;
+        };
+        let views = slot_views(device);
+        frame_bind(&mut effect, device, &views);
+
+        let (tex_a, _tex_b) = effect
+            .render_graph
+            .feedback_textures
+            .get("feedback")
+            .expect("feedback ping-pong textures allocated");
+        let w = tex_a.width();
+        let h = tex_a.height();
+        let fmt = tex_a.format();
+
+        // Build a bright source texture matching feedback size/format.
+        let src = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Seed Source Test Texture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let pixels = vec![180u8; (w * h * 4) as usize];
+        queue.write_texture(
+            src.as_image_copy(),
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        // Also test mismatched size source (must no-op cleanly).
+        let mismatched = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Mismatched Seed Source"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Seed Feedback Test Encoder"),
+        });
+        effect.seed_feedback_from(&mut encoder, device, &mismatched);
+        effect.seed_feedback_from(&mut encoder, device, &src);
+
+        // Read back tex_a to confirm seeded pixels landed.
+        let (_, padded_bpr) = crate::renderer::texture::padded_bytes_per_row(w, 4);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Seed Readback Buffer"),
+            size: (padded_bpr * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let (tex_a, _) = effect
+            .render_graph
+            .feedback_textures
+            .get("feedback")
+            .unwrap();
+        encoder.copy_texture_to_buffer(
+            tex_a.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        assert_eq!(
+            data[0], 180,
+            "seeded feedback texture must carry source pixel data"
+        );
     }
 }
