@@ -129,6 +129,8 @@ git clone https://github.com/p-viz/p-viz-preset-pack
 cargo run --release -- --media ~/music/track.mp3 --presets p-viz-preset-pack
 ```
 
+**Custom MilkDrop Packs & Textures:** The built-in texture pack covers all presets in `p-viz-preset-pack`. When loading third-party `.milk` packs, any additional referenced textures (`.png`, `.jpg`, `.bmp`, `.tga`, `.gif`) are resolved automatically from next to the preset file or a nearby `textures/` folder (`./textures`, `../textures`, `../../textures`).
+
 ## Workspace Layout
 
 ```
