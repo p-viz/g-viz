@@ -1391,6 +1391,14 @@ mod tests {
     fn test_loopback_and_mic_capture() {
         use crate::audio::AudioEngine;
 
+        // Headless Windows CI runners (Windows Server VMs without audio
+        // endpoints/service) trigger STATUS_ACCESS_VIOLATION inside cpal's
+        // WASAPI backend when probing capture devices. Keep running locally on
+        // real Windows hosts and on Linux/macOS CI.
+        if cfg!(target_os = "windows") && std::env::var_os("CI").is_some() {
+            return;
+        }
+
         // Test Loopback Capture
         let mut engine = AudioEngine::new();
         let res_loopback = engine.start_loopback();
