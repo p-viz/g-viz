@@ -381,7 +381,9 @@ impl MilkDropPipelines {
                     zoomed = -zoomed;
                 }
                 let sample_uv = zoomed + vec2<f32>(0.5, 0.5);
-                let color = textureSample(texture_main, sampler_main, sample_uv);
+                // Explicit LOD 0.0 avoids implicit gradients over UAV-derived UVs
+                // (q_vars is a storage buffer; DX12 FXC ps_5_1 rejects Sample() with X3662).
+                let color = textureSampleLevel(texture_main, sampler_main, sample_uv, 0.0);
                 return vec4<f32>(color.rgb, q_vars.echo_alpha);
             }
         "#;
