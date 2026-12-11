@@ -51,6 +51,21 @@ pub struct MilkDropPipelines {
 }
 
 impl MilkDropPipelines {
+    /// Drop cached bind-group/pipeline layouts and static pipelines.
+    ///
+    /// Must be called when creating or tearing down a `VizStage` (`wgpu::Instance`),
+    /// because `wgpu 30`'s `Device::eq` compares `DeviceId` without comparing the
+    /// owning `Instance`/`Global`, so a new `Instance`'s `DeviceId(0, 1)` would
+    /// otherwise collide with a previous `Instance`'s cached handles.
+    pub fn clear_static_caches() {
+        *SHARED_MILKDROP_LAYOUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *SHARED_STATIC_PIPELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Returns the shared MilkDrop bind group layout and pipeline layout for `device`.
     /// Every MilkDrop preset uses the identical binding layout, so creating it once per
     /// device allows `video_echo_pipeline` and `blur_pipeline` to be shared across presets.

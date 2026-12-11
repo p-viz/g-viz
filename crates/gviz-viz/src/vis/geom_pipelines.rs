@@ -34,6 +34,13 @@ pub struct GeometryPipelines {
 }
 
 impl GeometryPipelines {
+    /// Drop cached geometry pipelines and bind-group layout (see `MilkDropPipelines::clear_static_caches`).
+    pub fn clear_static_cache() {
+        *SHARED_GEOM_PIPELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Returns cached geometry pipelines and bind group layout for `(device, texture_format)`,
     /// compiling them once per device/format instead of on every MilkDrop preset init.
     pub fn get_or_create(

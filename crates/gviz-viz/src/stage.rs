@@ -364,6 +364,12 @@ struct PendingTransition {
     mode: u32,
 }
 
+impl Drop for VizStage {
+    fn drop(&mut self) {
+        crate::vis::milkdrop_effect::clear_all_static_caches();
+    }
+}
+
 impl VizStage {
     /// Compute aspect-preserving internal render dimensions capped at `max_h` (0 = native).
     pub fn capped_render_size(win_w: u32, win_h: u32, max_h: u32) -> (u32, u32) {
@@ -387,6 +393,7 @@ impl VizStage {
         cfg: VizConfig,
         links: StageLinks,
     ) -> Self {
+        crate::vis::milkdrop_effect::clear_all_static_caches();
         let background_gpu_compile = backend != wgpu::Backend::Gl;
         let sensitivity = cfg.sensitivity;
         let preset_dir = cfg.preset_dir.clone();
