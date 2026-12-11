@@ -79,5 +79,12 @@ jobs:
       - name: Cache cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: cargo test
+      - name: cargo test (macOS)
+        if: runner.os == 'macOS'
         run: cargo test --workspace -- --test-threads=1
+
+      # Skip doctests on Windows: rustdoc launches merged doctest binaries from
+      # %TEMP% without SDL3.dll on PATH. Doctests still run on Ubuntu & macOS.
+      - name: cargo test (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --lib --bins --tests -- --test-threads=1
