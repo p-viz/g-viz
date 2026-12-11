@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/gviz-shell", "crates/gviz-viz", "crates/gviz"]
 
 [workspace.package]
-version = "0.8.5"
+version = "0.8.6"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -47,7 +47,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 evalexpr = "8.0"
 
 # l-viz: contract-targeted transpilation (MilkDrop HLSL, Shadertoy GLSL, ISF)
-l-viz = "0.8.5"
+l-viz = "0.8.6"
 
 # Dear ImGui bindings ecosystem
 dear-imgui-rs = { version = "0.17", features = ["multi-viewport"] }

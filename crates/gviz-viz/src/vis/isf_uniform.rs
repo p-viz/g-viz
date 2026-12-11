@@ -5,9 +5,12 @@ use std::collections::HashMap;
 const TAU: f32 = std::f32::consts::TAU;
 
 /// Base angular rate of the auto-LFO at silent audio (rad/s).
-const AUTO_RATE_BASE: f32 = 1.6;
+const AUTO_RATE_BASE: f32 = 0.8;
 /// Depth floor so parameters still drift gently during quiet passages.
 const AUTO_DEPTH_FLOOR: f32 = 0.3;
+/// Overall excursion damping factor (0.5 = sweep up to ±50% of half-range
+/// around the author's DEFAULT instead of slamming into min/max extremes).
+const AUTO_DEPTH_SCALE: f32 = 0.5;
 /// Mid-band relative energy folded into oscillation speed.
 const AUTO_RATE_GAIN: f32 = 1.0 / 3.0;
 
@@ -176,7 +179,8 @@ pub fn generate_isf_auto_values(
         return Vec::new();
     }
     let rate = audio_rate(features);
-    let depth = AUTO_DEPTH_FLOOR + (1.0 - AUTO_DEPTH_FLOOR) * clamp01(features.bass_rel / 2.0);
+    let depth = AUTO_DEPTH_SCALE
+        * (AUTO_DEPTH_FLOOR + (1.0 - AUTO_DEPTH_FLOOR) * clamp01(features.bass_rel / 2.0));
 
     let mut out = Vec::new();
     for (index, param) in params.iter().enumerate() {
@@ -440,18 +444,18 @@ mod tests {
             assert_eq!(overrides.len(), 1);
             if let IsfAutoValue::Scalar(v) = overrides[0].value {
                 assert!(
-                    (0.0..=10.0).contains(&v),
-                    "value {v} outside declared range"
+                    (2.49..=7.51).contains(&v),
+                    "value {v} outside damped ±50% range around default"
                 );
-                if v <= 0.35 {
+                if v <= 2.65 {
                     saw_min = true;
                 }
-                if v >= 9.65 {
+                if v >= 7.35 {
                     saw_max = true;
                 }
             }
         }
-        assert!(saw_min && saw_max, "LFO must traverse full range");
+        assert!(saw_min && saw_max, "LFO must traverse damped range");
     }
 
     #[test]
