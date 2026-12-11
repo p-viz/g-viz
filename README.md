@@ -2,6 +2,8 @@
 
 Desktop GUI audio visualizer — the **G**UI member of the **p-viz** ecosystem, built on SDL3, `wgpu 30`, Dear ImGui, and [`l-viz`](https://crates.io/crates/l-viz) alongside [`t-viz`](../t-viz) (terminal visualizer).
 
+![g-viz desktop visualizer with full overlay panels and info bar](docs/images/g-viz-full-menu-1.png)
+
 ```
                   ┌──────────────────────────────────────────────┐
                   │                 p-viz ecosystem              │
@@ -19,6 +21,12 @@ Desktop GUI audio visualizer — the **G**UI member of the **p-viz** ecosystem, 
                              │  (lib-viz Core Engine)│
                              └───────────────────────┘
 ```
+
+## Screenshots
+
+| Media & Presets Panel | Minimal Info Bar |
+| :---: | :---: |
+| ![g-viz media and presets overlay panel over MilkDrop shader](docs/images/g-viz-media-preset-menu.png) | ![g-viz minimal info bar mode over MilkDrop shader](docs/images/g-viz-info-bar-2.png) |
 
 ## Features
 
