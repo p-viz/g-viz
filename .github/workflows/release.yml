@@ -155,7 +155,7 @@ jobs:
             - **Linux / WSL:** Extract the `.tar.gz` (keep `libSDL3.so.0` next to `g-viz`) and run `./g-viz`. Install `zenity` on minimal distros/WSL for native file dialogs; see `README.md` for WSL2/WSL3 (WSLg) notes.
             - **macOS:** Extract the `.zip` and drag `g-viz.app` into `/Applications` (or double-click directly).
             - **Preset corpus:** Clone [`p-viz-preset-pack`](https://github.com/p-viz/p-viz-preset-pack) and select it via **Open Folder** or `--preset /path/to/p-viz-preset-pack`.
-            - **Unsigned beta builds:** On macOS run `xattr -cr g-viz.app` (or Right-click -> Open); on Windows SmartScreen click **More info -> Run anyway**.
+            - **Unsigned beta builds:** On macOS run `xattr -cr g-viz.app` prior to opening; on Windows SmartScreen click **More info -> Run anyway**.
           files: |
             dist/g-viz-*.tar.gz
             dist/g-viz-*.zip
