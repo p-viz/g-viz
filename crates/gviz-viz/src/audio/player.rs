@@ -20,6 +20,8 @@ pub enum PlayerError {
     NoDevice,
     /// No audio input (microphone) device available.
     NoInputDevice,
+    /// System audio loopback is not supported under WSL.
+    LoopbackUnsupportedWsl,
     /// Failed to build audio stream.
     BuildStream(String),
     /// Failed to play stream.
@@ -33,6 +35,10 @@ impl std::fmt::Display for PlayerError {
         match self {
             PlayerError::NoDevice => write!(f, "no audio output device available"),
             PlayerError::NoInputDevice => write!(f, "no audio input device available"),
+            PlayerError::LoopbackUnsupportedWsl => write!(
+                f,
+                "loopback capture is not supported on WSL — run natively on Windows/Linux, or use Media/Mic input"
+            ),
             PlayerError::BuildStream(msg) => write!(f, "build stream error: {}", msg),
             PlayerError::PlayStream(msg) => write!(f, "play stream error: {}", msg),
             PlayerError::Config(msg) => write!(f, "config error: {}", msg),
@@ -210,6 +216,13 @@ impl AudioPlayer {
 
         #[cfg(not(target_os = "macos"))]
         {
+            // On WSL, Windows host loopback is not bridged due to virtualization
+            // limitations — fail fast before probing ALSA output devices.
+            #[cfg(target_os = "linux")]
+            if Self::is_wsl() {
+                return Err(PlayerError::LoopbackUnsupportedWsl);
+            }
+
             let output_device = host.default_output_device().ok_or(PlayerError::NoDevice)?;
 
             let output_name = output_device
@@ -223,26 +236,17 @@ impl AudioPlayer {
             );
 
             // Linux: use PulseAudio/PipeWire monitor source via parec.
-            // On WSL, Windows host loopback is unsupported due to virtualization limitations.
             #[cfg(target_os = "linux")]
             {
-                if Self::is_wsl() {
-                    Err(PlayerError::Config(
-                        "Loopback capture is not supported on WSL due to virtualization limitations. \
-                         Please run g-viz natively on Windows or native Linux, or use Mic input."
-                            .to_string(),
-                    ))
-                } else {
-                    let config = output_device
-                        .default_output_config()
-                        .map(|c| {
-                            let cfg: cpal::StreamConfig = c.into();
-                            cfg
-                        })
-                        .map_err(|e| PlayerError::BuildStream(e.to_string()))?;
+                let config = output_device
+                    .default_output_config()
+                    .map(|c| {
+                        let cfg: cpal::StreamConfig = c.into();
+                        cfg
+                    })
+                    .map_err(|e| PlayerError::BuildStream(e.to_string()))?;
 
-                    self.start_linux_loopback(config.sample_rate, config.channels)
-                }
+                self.start_linux_loopback(config.sample_rate, config.channels)
             }
 
             // Windows: build WASAPI loopback input stream directly on output device.
@@ -1484,6 +1488,7 @@ mod tests {
                     matches!(
                         e,
                         PlayerError::NoDevice
+                            | PlayerError::LoopbackUnsupportedWsl
                             | PlayerError::BuildStream(_)
                             | PlayerError::PlayStream(_)
                             | PlayerError::Config(_)
@@ -1536,6 +1541,11 @@ mod tests {
         assert_eq!(
             PlayerError::NoInputDevice.to_string(),
             "no audio input device available"
+        );
+        assert!(
+            PlayerError::LoopbackUnsupportedWsl
+                .to_string()
+                .contains("WSL")
         );
     }
 

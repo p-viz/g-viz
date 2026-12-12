@@ -1,14 +1,16 @@
 //! Native file and folder dialogs owned by the shell.
 //!
-//! Platform dispatch:
-//! - **macOS:** launched on the main thread via SDL3's
-//!   `SDL_ShowFileDialogWithProperties`, which attaches a non-blocking
-//!   AppKit sheet (`NSOpenPanel::beginSheetModalForWindow:completionHandler:`)
-//!   to the active SDL3 window. Rendering and event polling continue at full
-//!   framerate while the sheet is open, and `on_result` runs on a background
-//!   worker thread so directory scanning never hitches the UI.
-//! - **Windows / Linux:** dispatched on a background worker thread via `rfd`
-//!   so blocking OS dialogs never stall the SDL/render loop.
+//! All platforms use SDL3's non-blocking `SDL_ShowFileDialogWithProperties`
+//! launched from the main thread and parented to the active SDL3 window:
+//! - **macOS:** non-blocking AppKit Cocoa sheet (`NSOpenPanel`).
+//! - **Windows:** modern COM `IFileDialog` / `IFileOpenDialog` on an SDL
+//!   background thread.
+//! - **Linux / WSLg:** async XDG Desktop Portal over D-Bus, falling back to
+//!   `zenity` on an SDL background thread.
+//!
+//! Rendering and event polling continue at full framerate while the dialog is
+//! open, and `on_result` runs on a background worker thread so recursive folder
+//! scanning never hitches the UI.
 
 use crate::logger;
 use std::fmt;
@@ -122,7 +124,7 @@ pub(crate) fn format_sdl_pattern(extensions: &[String]) -> Option<String> {
     }
 }
 
-/// Present `request` using the platform-appropriate non-blocking native dialog.
+/// Present `request` using SDL3's non-blocking native file/folder dialog.
 ///
 /// Must be called from the main thread (inside [`crate::app::Application`]).
 pub fn show(window: Option<&sdl3::video::Window>, request: DialogRequest) {
@@ -131,18 +133,10 @@ pub fn show(window: Option<&sdl3::video::Window>, request: DialogRequest) {
         return;
     };
 
-    #[cfg(target_os = "macos")]
-    show_macos_sdl(window, request, guard);
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = window;
-        show_rfd_background(request, guard);
-    }
+    show_sdl_dialog(window, request, guard);
 }
 
-#[cfg(target_os = "macos")]
-fn show_macos_sdl(
+fn show_sdl_dialog(
     window: Option<&sdl3::video::Window>,
     request: DialogRequest,
     guard: DialogGuard,
@@ -159,7 +153,7 @@ fn show_macos_sdl(
     };
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
-    struct MacosDialogContext {
+    struct SdlDialogContext {
         on_result: Option<DialogCallback>,
         _guard: DialogGuard,
         // Keep CStrings and SDL_DialogFileFilter array alive until SDL invokes
@@ -179,8 +173,8 @@ fn show_macos_sdl(
                 return;
             }
             // SAFETY: `userdata` was allocated via `Box::into_raw` in
-            // `show_macos_sdl` and SDL guarantees the callback runs at most once.
-            let mut ctx = unsafe { Box::from_raw(userdata as *mut MacosDialogContext) };
+            // `show_sdl_dialog` and SDL guarantees the callback runs at most once.
+            let mut ctx = unsafe { Box::from_raw(userdata as *mut SdlDialogContext) };
 
             let picked: Option<PathBuf> = if filelist.is_null() {
                 let err = sdl3::get_error();
@@ -246,7 +240,7 @@ fn show_macos_sdl(
 
     let title_cstr = CString::new(request.title).ok();
 
-    let ctx = Box::new(MacosDialogContext {
+    let ctx = Box::new(SdlDialogContext {
         on_result: Some(request.on_result),
         _guard: guard,
         _filter_strings: filter_strings,
@@ -294,31 +288,6 @@ fn show_macos_sdl(
         let userdata = Box::into_raw(ctx) as *mut c_void;
         SDL_ShowFileDialogWithProperties(dialog_type, Some(on_sdl_dialog), userdata, props);
         SDL_DestroyProperties(props);
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn show_rfd_background(request: DialogRequest, guard: DialogGuard) {
-    if let Err(e) = std::thread::Builder::new()
-        .name("gviz-file-dialog".to_owned())
-        .spawn(move || {
-            let _guard = guard;
-            let mut dlg = rfd::FileDialog::new().set_title(&request.title);
-            let picked = match request.kind {
-                DialogKind::OpenFile { filters } => {
-                    for filter in &filters {
-                        let exts: Vec<&str> =
-                            filter.extensions.iter().map(String::as_str).collect();
-                        dlg = dlg.add_filter(&filter.name, &exts);
-                    }
-                    dlg.pick_file()
-                }
-                DialogKind::OpenFolder => dlg.pick_folder(),
-            };
-            (request.on_result)(picked);
-        })
-    {
-        logger::error(format!("Failed to spawn file dialog thread: {e}"));
     }
 }
 

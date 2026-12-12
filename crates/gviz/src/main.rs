@@ -906,6 +906,9 @@ fn draw_media_presets_window(
                     Err(e) => {
                         logger::error(format!("Loopback failed: {e}"));
                         *status_notice = Some(match e {
+                            gviz_viz::audio::PlayerError::LoopbackUnsupportedWsl => {
+                                "Loopback not supported on WSL — use Media or Mic".to_string()
+                            }
                             gviz_viz::audio::PlayerError::NoDevice => {
                                 "Loopback unavailable: no audio output device".to_string()
                             }

@@ -95,7 +95,7 @@ On Windows, the cargo-built `SDL3.dll` is placed next to the `g-viz.exe` binary 
 
 `g-viz` runs on WSL3/WSLg with native dialogs, audio playback/mic capture, and hardware GPU acceleration via Mesa's `d3d12` OpenGL driver:
 
-- **File/folder dialogs:** `rfd` uses XDG Desktop Portal with a `zenity` fallback. Minimal Ubuntu WSL images ship neither — install `zenity` (lightest) or `xdg-desktop-portal` + `xdg-desktop-portal-gtk`:
+- **File/folder dialogs:** SDL3 uses XDG Desktop Portal with a `zenity` fallback on Linux. Minimal Ubuntu WSL images ship neither — install `zenity` (lightest) or `xdg-desktop-portal` + `xdg-desktop-portal-gtk`:
   ```bash
   sudo apt install zenity
   ```

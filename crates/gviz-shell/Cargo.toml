@@ -28,7 +28,3 @@ wgpu = { workspace = true }
 dear-imgui-rs = { workspace = true }
 dear-imgui-sdl3 = { workspace = true }
 dear-imgui-wgpu = { workspace = true }
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-# Native file/folder dialogs on Windows & Linux (macOS uses SDL3 Cocoa sheet dialogs)
-rfd = { workspace = true }

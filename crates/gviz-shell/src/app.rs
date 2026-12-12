@@ -453,8 +453,7 @@ impl<S: Stage> Application<S> {
         }
 
         // Launch any requested native file/folder dialog on the main thread
-        // outside the ImGui frame scope (non-blocking sheet on macOS, background
-        // rfd thread on Windows/Linux).
+        // outside the ImGui frame scope via SDL3's non-blocking dialog API.
         if let Some(request) = pending_dialog {
             dialog::show(window.as_ref(), request);
         }
