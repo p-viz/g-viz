@@ -32,42 +32,53 @@ fn noise(p: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let old_color = textureSample(old_tex, sampler_, in.uv);
-    let new_color = textureSample(new_tex, sampler_, in.uv);
-    let t = uniforms.transition;
+    let t = clamp(uniforms.transition, 0.0, 1.0);
     let mode = uniforms.mode;
-    let res = uniforms.resolution;
+    let res = max(uniforms.resolution, vec2<f32>(1.0));
 
     // Mode 0: Fade (linear cross-dissolve)
     if (mode == 0u) {
+        let old_color = textureSample(old_tex, sampler_, in.uv);
+        let new_color = textureSample(new_tex, sampler_, in.uv);
         return mix(old_color, new_color, t);
     }
 
-    // Mode 1: Wipe Left (hard edge sweeps left to right)
+    // Mode 1: Wipe Left (soft edge sweeps left to right, fully old at t=0, fully new at t=1)
     if (mode == 1u) {
-        let edge = smoothstep(t - 0.02, t + 0.02, in.uv.x);
+        let old_color = textureSample(old_tex, sampler_, in.uv);
+        let new_color = textureSample(new_tex, sampler_, in.uv);
+        let pos = mix(-0.02, 1.02, t);
+        let edge = smoothstep(pos - 0.02, pos + 0.02, in.uv.x);
         return mix(new_color, old_color, edge);
     }
 
-    // Mode 2: Wipe Down (hard edge sweeps top to bottom)
+    // Mode 2: Wipe Down (soft edge sweeps top to bottom, fully old at t=0, fully new at t=1)
     if (mode == 2u) {
-        let edge = smoothstep(t - 0.02, t + 0.02, in.uv.y);
+        let old_color = textureSample(old_tex, sampler_, in.uv);
+        let new_color = textureSample(new_tex, sampler_, in.uv);
+        let pos = mix(-0.02, 1.02, t);
+        let edge = smoothstep(pos - 0.02, pos + 0.02, in.uv.y);
         return mix(new_color, old_color, edge);
     }
 
-    // Mode 3: Iris (circular mask opens from center)
+    // Mode 3: Iris (circular mask opens from center past all corners)
     if (mode == 3u) {
+        let old_color = textureSample(old_tex, sampler_, in.uv);
+        let new_color = textureSample(new_tex, sampler_, in.uv);
         let center = vec2<f32>(0.5, 0.5);
         let dist = distance(in.uv, center);
-        let radius = t * 0.7071;
+        let radius = mix(-0.02, 0.73, t);
         let edge = smoothstep(radius - 0.02, radius + 0.02, dist);
         return mix(new_color, old_color, edge);
     }
 
     // Mode 4: Dissolve (noise-threshold dithered transition)
     if (mode == 4u) {
+        let old_color = textureSample(old_tex, sampler_, in.uv);
+        let new_color = textureSample(new_tex, sampler_, in.uv);
         let n = noise(in.uv * 8.0 + t * 3.0);
-        let dissolve = smoothstep(t - 0.05, t + 0.05, n);
+        let thresh = mix(-0.05, 1.05, t);
+        let dissolve = smoothstep(thresh - 0.05, thresh + 0.05, n);
         return mix(new_color, old_color, dissolve);
     }
 
@@ -80,9 +91,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let swirl_amount = t * (1.0 - t) * 4.0;
         let swirl = swirl_amount * exp(-dist * 4.0);
         let new_angle = angle + swirl;
-        let distorted_uv = center + vec2<f32>(cos(new_angle), sin(new_angle)) * dist;
-        let old_sample = textureSample(old_tex, sampler_, clamp(distorted_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
-        let new_sample = textureSample(new_tex, sampler_, clamp(distorted_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let distorted_uv = clamp(
+            center + vec2<f32>(cos(new_angle), sin(new_angle)) * dist,
+            vec2<f32>(0.0),
+            vec2<f32>(1.0),
+        );
+        let old_sample = textureSample(old_tex, sampler_, distorted_uv);
+        let new_sample = textureSample(new_tex, sampler_, distorted_uv);
         return mix(old_sample, new_sample, t);
     }
 
@@ -91,23 +106,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let center = vec2<f32>(0.5, 0.5);
         let old_scale = mix(1.0, 2.0, t);
         let new_scale = mix(2.0, 1.0, t);
-        let old_uv = (in.uv - center) / old_scale + center;
-        let new_uv = (in.uv - center) / new_scale + center;
-        let old_sample = textureSample(old_tex, sampler_, clamp(old_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
-        let new_sample = textureSample(new_tex, sampler_, clamp(new_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let old_uv = clamp((in.uv - center) / old_scale + center, vec2<f32>(0.0), vec2<f32>(1.0));
+        let new_uv = clamp((in.uv - center) / new_scale + center, vec2<f32>(0.0), vec2<f32>(1.0));
+        let old_sample = textureSample(old_tex, sampler_, old_uv);
+        let new_sample = textureSample(new_tex, sampler_, new_uv);
         return mix(old_sample, new_sample, t);
     }
 
-    // Mode 7: Pixelate (old pixelates then resolves into new)
+    // Mode 7: Pixelate (old pixelates down to coarse blocks at midpoint, then resolves into new)
     if (mode == 7u) {
-        let max_pixels = 40.0;
-        let pixel_size = mix(1.0, max_pixels, sin(t * 3.14159));
-        let px = floor(in.uv * pixel_size) / pixel_size;
+        let peak = sin(t * 3.14159265);
+        let coarse = vec2<f32>(32.0, max(18.0, 32.0 * (res.y / res.x)));
+        let target_blocks = min(res, coarse);
+        let blocks = max(res * pow(target_blocks / res, vec2<f32>(peak)), vec2<f32>(1.0));
+        let px = clamp((floor(in.uv * blocks) + vec2<f32>(0.5)) / blocks, vec2<f32>(0.0), vec2<f32>(1.0));
         let old_sample = textureSample(old_tex, sampler_, px);
         let new_sample = textureSample(new_tex, sampler_, px);
         return mix(old_sample, new_sample, t);
     }
 
     // Fallback: fade
+    let old_color = textureSample(old_tex, sampler_, in.uv);
+    let new_color = textureSample(new_tex, sampler_, in.uv);
     return mix(old_color, new_color, t);
 }

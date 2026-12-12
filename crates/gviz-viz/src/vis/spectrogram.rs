@@ -1,6 +1,6 @@
 use super::VisualEffect;
 use crate::fft::features::AudioFeatures;
-use crate::renderer::pipeline::{create_fullscreen_pipeline, create_linear_sampler};
+use crate::renderer::pipeline::create_fullscreen_pipeline;
 use crate::renderer::{
     FullscreenQuadDraw, PassLoadOp, RenderConfig, RenderGraph, RenderGraphNode, ShaderUniforms,
 };
@@ -77,8 +77,17 @@ impl VisualEffect for SpectrogramEffect {
             .create_view(&wgpu::TextureViewDescriptor::default());
         self.texture_view = Some(view);
 
-        // Create sampler
-        let sampler = create_linear_sampler(device);
+        // Create sampler: clamp X (frequency bands), repeat Y (ring-buffer wrap seam)
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Spectrogram Ring Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         self.sampler = Some(sampler);
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

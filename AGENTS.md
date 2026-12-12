@@ -61,8 +61,13 @@ origin).
 - **Lift & adapt from t-viz:** keep lifted files' module paths identical to
   t-viz (`crate::fft::features`, `crate::renderer::*`, `crate::vis::*`) so
   future re-lifts are diff-friendly. Note any divergence in the module doc.
-- **wgpu version alignment:** t-viz pins wgpu 30; l-viz validates against
-  naga 30. Contract shaders compiled here must remain byte-compatible.
+- **wgpu version alignment:** `t-viz` pins `wgpu 30`; `l-viz` validates against
+  `naga 30`. Contract shaders compiled here must remain byte-compatible with
+  `../l-viz/docs/RENDER-CONTRACT.md`.
+- **ImGui ASCII font constraint:** Dear ImGui's default bitmap font only covers
+  printable ASCII (`0x20`–`0x7F`); avoid em-dashes (`—`) or non-ASCII glyphs in
+  toasts/log strings rendered in ImGui (they display as `?`). `info_bar.rs`
+  checks glyph widths dynamically before using `│`.
 
 ## Subsystem map (origin → g-viz)
 
@@ -92,12 +97,17 @@ it current when lifting new code.
   (or `@executable_path` on macOS) so binaries and test harnesses resolve
   `libSDL3.so.0` placed next to the binary without requiring `LD_LIBRARY_PATH`.
 
-## Known phase-1 placeholders
+## Current Scope & Known Deferrals
 
-- Playlist management (multi-file queues, auto-advance, shuffle/repeat),
-  transitions/beat-cuts and the ISF/MilkDrop UI parameter panels land next.
-- `dev_mode` is read at startup only; live watcher toggle deferred.
-- Seek slider commits on release; drag-scrubbing refinement deferred.
+- Playlists (multi-file queues, folder/M3U scan, auto-advance, shuffle/repeat),
+  8-mode crossfade transitions, beat-triggered Hard Cuts, live Hot Reload
+  toggle, render resolution cap, 6 UI themes, macOS CoreAudio Process Tap
+  loopback + `.app` bundle, and WSL2/WSL3 (WSLg) support are all shipped.
+- Glitch beat-cuts are intentionally exclusive to `t-viz --retro` (not exposed
+  in `g-viz` CLI or UI).
+- Interactive ISF/MilkDrop parameter-override panels remain deferred.
+- CLI `--preset <dir>` (alias `--presets`) overrides persisted `preset_dir` for
+  the session.
 
 ## Test hooks
 

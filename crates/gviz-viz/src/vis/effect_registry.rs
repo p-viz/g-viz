@@ -179,6 +179,7 @@ const MAX_CACHED_EFFECTS: usize = 5;
 pub enum PresetSource {
     BuiltInEqualiser,
     BuiltInSpectrogram,
+    BuiltInOscilloscope,
     BuiltInGlitch,
     File(PathBuf, ShaderFormat),
 }
@@ -270,6 +271,8 @@ impl EffectRegistry {
             PresetSource::BuiltInEqualiser
         } else if name == "Spectrogram" {
             PresetSource::BuiltInSpectrogram
+        } else if name == "Oscilloscope" {
+            PresetSource::BuiltInOscilloscope
         } else if name == "decrunching" {
             PresetSource::BuiltInGlitch
         } else {
@@ -328,6 +331,7 @@ impl EffectRegistry {
         match &preset.source {
             PresetSource::BuiltInEqualiser
             | PresetSource::BuiltInSpectrogram
+            | PresetSource::BuiltInOscilloscope
             | PresetSource::BuiltInGlitch => "Preset",
             PresetSource::File(path, format) => {
                 if let Some(ref ss) = preset.shader_source {
@@ -416,6 +420,11 @@ impl EffectRegistry {
                 let mut spec = crate::vis::spectrogram::SpectrogramEffect::new();
                 spec.init(device, config);
                 Box::new(spec)
+            }
+            PresetSource::BuiltInOscilloscope => {
+                let mut scope = crate::vis::oscilloscope::OscilloscopeEffect::new();
+                scope.init(device, config);
+                Box::new(scope)
             }
             PresetSource::BuiltInGlitch => {
                 let mut glitch = crate::vis::glitch::GlitchCutEffect::new();

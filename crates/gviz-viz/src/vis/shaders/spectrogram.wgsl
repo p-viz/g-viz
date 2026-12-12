@@ -19,9 +19,9 @@ struct AudioUniforms {
     i_date_month: f32,
     i_date_day: f32,
     i_date_seconds: f32,
-    _ichan_pad_0: f32,
-    _ichan_pad_1: f32,
-    _ichan_pad_2: f32,
+    progress: f32,
+    frame: u32,
+    _ichan_pad: u32,
     i_channel_resolution: array<vec4<f32>, 10>,
     i_mouse: vec4<f32>,
     i_mouse_button: u32,
@@ -56,17 +56,29 @@ fn palette(t: f32) -> vec3<f32> {
     return c4;
 }
 
+fn sample_band(band: u32, history_y: f32) -> f32 {
+    // Sample exact texel center on X (16 texels x 4 RGBA channels = 64 frequency bands)
+    // so linear filtering smooths history along Y without bleeding across channels on X.
+    let px = (f32(band / 4u) + 0.5) / 16.0;
+    let rgba = textureSample(spectrogram_tex, tex_sampler, vec2<f32>(px, history_y));
+    let ch = band % 4u;
+    if (ch == 0u) { return rgba.r; }
+    if (ch == 1u) { return rgba.g; }
+    if (ch == 2u) { return rgba.b; }
+    return rgba.a;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // uv.x = scroll offset (0=recent, 1=oldest), uv.y = frequency (0=low, 1=high)
-    // We unwrap the ring buffer using write_offset
+    // Unwrap the 256-row history ring buffer using write_offset.
     let history_y = fract((audio.write_offset - in.uv.x * 256.0) / 256.0);
-    
-    // Sample texture: frequency is x-axis (in.uv.y), history is y-axis (history_y)
-    let rgba = textureSample(spectrogram_tex, tex_sampler, vec2<f32>(in.uv.y, history_y));
-    
-    // Average all 4 channels for energy (each channel = 8 bins averaged)
-    let energy = (rgba.r + rgba.g + rgba.b + rgba.a) / 4.0;
+
+    // Smoothly interpolate across all 64 packed frequency bands.
+    let band_pos = clamp(in.uv.y, 0.0, 1.0) * 63.0;
+    let b0 = u32(band_pos);
+    let b1 = min(b0 + 1u, 63u);
+    let energy = mix(sample_band(b0, history_y), sample_band(b1, history_y), fract(band_pos));
     let color = palette(clamp(energy, 0.0, 1.0));
     return vec4<f32>(color, 1.0);
 }

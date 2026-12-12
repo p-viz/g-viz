@@ -28,8 +28,6 @@ pub struct Config {
     pub transition_speed: String,
     /// Beat-triggered instant preset switches (default: on).
     pub hard_cuts: bool,
-    /// Beat-triggered glitch effect + preset switch (legacy/CLI).
-    pub glitch_cuts: bool,
     /// Maximum internal render height in pixels (0 = Native, e.g. 1440 / 1080 / 720).
     pub max_render_height: u32,
     /// ImGui color theme ID (e.g. "p-viz", "catppuccin", "tokyo_night", "nord", "gruvbox", "amber_crt").
@@ -43,7 +41,7 @@ pub fn clamp_preset_interval(secs: u64) -> u64 {
         0 | 1 => secs,
         2..=4 => {
             crate::logger::warning(format!(
-                "preset_interval {secs}s below production minimum 5s — clamping to 5s (use 1 for smoke tests, 0 to disable)"
+                "preset_interval {secs}s below production minimum 5s - clamping to 5s (use 1 for smoke tests, 0 to disable)"
             ));
             5
         }
@@ -62,7 +60,6 @@ impl Default for Config {
             preset_interval: 15,
             transition_speed: "random".to_string(),
             hard_cuts: true,
-            glitch_cuts: false,
             max_render_height: 720,
             theme: "p-viz".to_string(),
         }
@@ -113,9 +110,6 @@ impl Config {
         });
         config.apply_field(&value, &["hardCuts", "hard_cuts"], |c, v| {
             c.hard_cuts = v;
-        });
-        config.apply_field(&value, &["glitchCuts", "glitch_cuts"], |c, v| {
-            c.glitch_cuts = v;
         });
         config.apply_field(&value, &["maxRenderHeight", "max_render_height"], |c, v| {
             c.max_render_height = v;
@@ -340,7 +334,7 @@ mod tests {
             "/Applications/g-viz.app/Contents/MacOS"
         )));
         assert!(!is_macos_app_bundle_dir(Path::new(
-            "/Users/m1/Projects/g-viz/target/release"
+            "/Users/dev/g-viz/target/release"
         )));
         assert!(!is_macos_app_bundle_dir(Path::new(
             "/tmp/not-a-bundle/Contents/MacOS"

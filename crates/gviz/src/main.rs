@@ -520,7 +520,6 @@ fn main() -> Result<()> {
                     preset_interval_secs: interval,
                     transition_speed,
                     hard_cuts: *HARD_CUTS_OVERRIDE.get().unwrap_or(&config.hard_cuts),
-                    glitch_cuts: *GLITCH_CUTS_OVERRIDE.get().unwrap_or(&config.glitch_cuts),
                     max_render_height: config.max_render_height,
                 },
                 stage_links,
@@ -534,8 +533,8 @@ fn main() -> Result<()> {
         load_and_play(&drop_shared, path);
     });
 
-    // Optional overrides: gviz [--media <path>|<folder>] [--presets <dir>] [--auto-switch <secs>]
-    //   [--interval <secs>] [--transition <slow|standard|fast|random|ms>] [--hard-cuts] [--glitch-cuts]
+    // Optional overrides: gviz [--media <path>|<folder>] [--preset <dir>] [--auto-switch <secs>]
+    //   [--interval <secs>] [--transition <slow|standard|fast|random|ms>] [--hard-cuts]
     //   [--songlengths <HVSC Songlengths.txt>]
     let mut args = std::env::args().skip(1);
     let mut pending_media: Option<String> = None;
@@ -543,7 +542,7 @@ fn main() -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--media" => pending_media = args.next(),
-            "--presets" => pending_presets = args.next(),
+            "--preset" | "--presets" => pending_presets = args.next(),
             "--auto-switch" => {
                 if let Some(v) = args.next().and_then(|v| v.parse::<f32>().ok()) {
                     gviz_viz::stage::AUTO_SWITCH_SECS
@@ -563,11 +562,6 @@ fn main() -> Result<()> {
             }
             "--hard-cuts" => {
                 HARD_CUTS_OVERRIDE.set(true).expect("hard cuts set once");
-            }
-            "--glitch-cuts" => {
-                GLITCH_CUTS_OVERRIDE
-                    .set(true)
-                    .expect("glitch cuts set once");
             }
             "--songlengths" => {
                 if let Some(v) = args.next() {
@@ -905,15 +899,7 @@ fn draw_media_presets_window(
                     }
                     Err(e) => {
                         logger::error(format!("Loopback failed: {e}"));
-                        *status_notice = Some(match e {
-                            gviz_viz::audio::PlayerError::LoopbackUnsupportedWsl => {
-                                "Loopback not supported on WSL — use Media or Mic".to_string()
-                            }
-                            gviz_viz::audio::PlayerError::NoDevice => {
-                                "Loopback unavailable: no audio output device".to_string()
-                            }
-                            _ => "Loopback unavailable — see Debug Log Console".to_string(),
-                        });
+                        *status_notice = Some(loopback_error_notice(&e).to_string());
                     }
                 }
             }
@@ -949,7 +935,7 @@ fn draw_media_presets_window(
                     }
                     Err(e) => {
                         logger::error(format!("Mic input failed: {e}"));
-                        *status_notice = Some(format!("Mic unavailable: {e}"));
+                        *status_notice = Some(mic_error_notice(&e).to_string());
                     }
                 }
             }
@@ -1111,8 +1097,8 @@ fn draw_media_presets_window(
                         0.0
                     };
                     // Fixed chrome of the Presets section below:
-                    // spacing + header + Open row + Active text + Prev/Next + Advance/Shuffle + error.
-                    let presets_chrome = frame_h * 4.5 + text_h * 3.0 + err_h;
+                    // spacing + header + Open row + Prev/Next + Advance/Shuffle + error.
+                    let presets_chrome = frame_h * 4.5 + text_h * 2.0 + err_h;
                     let shared_list_h = (avail_y - presets_chrome).max(180.0);
                     let queue_h = (shared_list_h * 0.45).max(90.0);
                     ui.list_box_config("##queue")
@@ -1184,18 +1170,6 @@ fn draw_media_presets_window(
                     },
                 ));
             }
-
-            let active_str = format!(
-                "Active ({} of {}): {}",
-                status.preset_index + 1,
-                status.preset_count.max(1),
-                if status.preset_name.is_empty() {
-                    "(loading)"
-                } else {
-                    &status.preset_name
-                }
-            );
-            centered_text(ui, active_str);
 
             if ui.button_with_size("< Prev Preset##presets", [btn_w2, 0.0])
                 && let Ok(mut commands) = shared.commands.lock()
@@ -1340,7 +1314,6 @@ fn draw_settings_window(
                     });
                 }
                 actions.hard_cuts = Some(next_on);
-                actions.glitch_cuts = Some(false);
             }
             ui.same_line();
             let dev_label = if status.dev_mode_active {
@@ -1598,13 +1571,33 @@ fn draw_log_console(ui: &Ui, show: &mut bool) {
 
 static CONSOLE_FILTERS: std::sync::OnceLock<Mutex<ConsoleFilters>> = std::sync::OnceLock::new();
 
-/// Startup-only preset directory override (`--presets`), consulted by the
+/// Startup-only preset directory override (`--preset`, alias `--presets`), consulted by the
 /// stage factory before persisted config defaults.
 static PRESET_DIR_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static INTERVAL_OVERRIDE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 static TRANSITION_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static HARD_CUTS_OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static GLITCH_CUTS_OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Short ASCII toast message when loopback capture fails (Dear ImGui's default
+/// font is ASCII-only, so avoid em-dashes which render as `?`).
+fn loopback_error_notice(err: &gviz_viz::audio::PlayerError) -> &'static str {
+    match err {
+        gviz_viz::audio::PlayerError::LoopbackUnsupportedWsl => {
+            "Loopback not supported on WSL - use Media or Mic"
+        }
+        gviz_viz::audio::PlayerError::NoDevice => "Loopback unavailable: no audio output device",
+        _ => "Loopback unavailable - see Debug Log Console",
+    }
+}
+
+/// Short ASCII toast message when microphone capture fails. The full OS/CoreAudio
+/// error is logged to the Debug Log Console rather than overflowing the toast.
+fn mic_error_notice(err: &gviz_viz::audio::PlayerError) -> &'static str {
+    match err {
+        gviz_viz::audio::PlayerError::NoInputDevice => "Mic unavailable: no audio input device",
+        _ => "Mic unavailable - see Debug Log Console",
+    }
+}
 
 fn parse_transition_speed(s: &str) -> gviz_viz::renderer::TransitionSpeed {
     use gviz_viz::renderer::TransitionSpeed;
@@ -1669,5 +1662,29 @@ mod tests {
         assert_eq!(ease_out_cubic(0.0), 0.0);
         assert_eq!(ease_out_cubic(1.0), 1.0);
         assert!(ease_out_cubic(0.5) > 0.5);
+    }
+
+    #[test]
+    fn audio_error_notices_are_concise_ascii() {
+        use gviz_viz::audio::PlayerError;
+        let notices = [
+            loopback_error_notice(&PlayerError::LoopbackUnsupportedWsl),
+            loopback_error_notice(&PlayerError::NoDevice),
+            loopback_error_notice(&PlayerError::BuildStream("verbose".into())),
+            mic_error_notice(&PlayerError::NoInputDevice),
+            mic_error_notice(&PlayerError::BuildStream("verbose coreaudio err".into())),
+        ];
+        for msg in notices {
+            assert!(msg.is_ascii(), "ImGui toast must be ASCII: {msg}");
+            assert!(!msg.contains("verbose"), "toast should stay concise: {msg}");
+        }
+        assert_eq!(
+            loopback_error_notice(&PlayerError::LoopbackUnsupportedWsl),
+            "Loopback not supported on WSL - use Media or Mic"
+        );
+        assert_eq!(
+            mic_error_notice(&PlayerError::NoInputDevice),
+            "Mic unavailable: no audio input device"
+        );
     }
 }

@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: windows-latest
+            target: windows-x86_64
+          - os: macos-latest
+            target: macos-arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config cmake ninja-build \
+            libasound2-dev libgtk-3-dev libdbus-1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev
+
+      - name: Install ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build & package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo build --release --locked --bin g-viz
+          TAG="${GITHUB_REF_NAME}"
+          NAME="g-viz-${TAG}-${{ matrix.target }}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}"
+          cp target/release/g-viz README.md LICENSE "${STAGE}/"
+          if [[ -f target/release/g-viz.png ]]; then
+            cp target/release/g-viz.png "${STAGE}/"
+          fi
+          SDL_SO="$(find target/release -maxdepth 1 -name 'libSDL3.so.0' | head -n 1)"
+          if [[ -z "${SDL_SO}" ]]; then
+            SDL_SO="$(find target/release -name 'libSDL3.so.0' | head -n 1)"
+          fi
+          if [[ -z "${SDL_SO}" ]]; then
+            echo "libSDL3.so.0 not found under target/release" >&2
+            exit 1
+          fi
+          cp -L "${SDL_SO}" "${STAGE}/libSDL3.so.0"
+          chmod +x "${STAGE}/g-viz"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+
+      - name: Build & package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin g-viz
+          $tag = $env:GITHUB_REF_NAME
+          $name = "g-viz-$tag-${{ matrix.target }}"
+          $stage = "dist\$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $dll = Get-ChildItem -Path target\release -Filter SDL3.dll -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $dll) { throw "SDL3.dll not found under target\release" }
+          Copy-Item target\release\g-viz.exe, $dll.FullName, README.md, LICENSE -Destination $stage
+          Compress-Archive -Path $stage -DestinationPath "dist\$name.zip" -Force
+
+      - name: Build & package (macOS .app bundle)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cargo build --release --locked --bin g-viz
+          if [[ ! -f target/release/libSDL3.0.dylib ]]; then
+            SDL_DYLIB="$(find target/release -name 'libSDL3.0.dylib' | head -n 1)"
+            if [[ -n "${SDL_DYLIB}" ]]; then
+              cp -L "${SDL_DYLIB}" target/release/libSDL3.0.dylib
+            fi
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          NAME="g-viz-${TAG}-${{ matrix.target }}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}"
+          ./scripts/bundle-macos.sh --skip-build --out "${STAGE}/g-viz.app"
+          cp README.md LICENSE "${STAGE}/"
+          ditto -c -k --sequesterRsrc --keepParent "${STAGE}" "dist/${NAME}.zip"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: g-viz-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum g-viz-* > SHA256SUMS.txt
+
+      - name: Detect pre-release
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ### Downloads & Quick Start
+
+            - **Windows:** Extract the `.zip` (keep `SDL3.dll` next to `g-viz.exe`) and launch `g-viz.exe`.
+            - **Linux / WSL:** Extract the `.tar.gz` (keep `libSDL3.so.0` next to `g-viz`) and run `./g-viz`. Install `zenity` on minimal distros/WSL for native file dialogs; see `README.md` for WSL2/WSL3 (WSLg) notes.
+            - **macOS:** Extract the `.zip` and drag `g-viz.app` into `/Applications` (or double-click directly).
+            - **Preset corpus:** Clone [`p-viz-preset-pack`](https://github.com/p-viz/p-viz-preset-pack) and select it via **Open Folder** or `--preset /path/to/p-viz-preset-pack`.
+            - **Unsigned beta builds:** On macOS run `xattr -cr g-viz.app` (or Right-click -> Open); on Windows SmartScreen click **More info -> Run anyway**.
+          files: |
+            dist/g-viz-*.tar.gz
+            dist/g-viz-*.zip
+            dist/SHA256SUMS.txt

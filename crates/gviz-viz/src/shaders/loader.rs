@@ -930,6 +930,9 @@ fn discover_recursive_with_check(
                     if let Ok(bytes) = fs::read(&path) {
                         let content = String::from_utf8_lossy(&bytes);
                         let format = detect_format(&path, &content);
+                        if format == ShaderFormat::Unknown {
+                            continue;
+                        }
                         let is_isf = super::isf::extract_isf_block(&content).is_some();
                         let diag = match format {
                             ShaderFormat::GlslShaderToy | ShaderFormat::GlslGeneric => {
@@ -949,6 +952,9 @@ fn discover_recursive_with_check(
                     if let Ok((_entry_name, content, format)) =
                         super::zip_loader::read_shader_from_zip(&path)
                     {
+                        if format == ShaderFormat::Unknown {
+                            continue;
+                        }
                         let is_isf = super::isf::extract_isf_block(&content).is_some();
                         let diag = match format {
                             ShaderFormat::GlslShaderToy | ShaderFormat::GlslGeneric => {
@@ -1146,5 +1152,34 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 "per-frame {name} write must disable the flip"
             );
         }
+    }
+
+    #[test]
+    fn discover_skips_non_shader_json_files() {
+        let dir =
+            std::env::temp_dir().join(format!("gviz-discover-json-test-{}", std::process::id()));
+        let val_dir = dir.join("validation");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&val_dir).expect("create temp dirs");
+        fs::write(
+            val_dir.join("milkdrop-baseline.json"),
+            r#"{"total": 9713, "e2e_ok": 9713, "failed_files": []}"#,
+        )
+        .expect("write baseline json");
+        fs::write(
+            dir.join("valid_shadertoy.json"),
+            r#"{"info":{"name":"Test"},"renderpass":[{"name":"Image","type":"image","code":"void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = vec4(1.0); }","inputs":[]}]}"#,
+        )
+        .expect("write shadertoy json");
+
+        let found = discover_shaders_with_check(&dir);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].0.file_name().and_then(|n| n.to_str()),
+            Some("valid_shadertoy.json")
+        );
+        assert_eq!(found[0].1, ShaderFormat::GlslShaderToy);
     }
 }

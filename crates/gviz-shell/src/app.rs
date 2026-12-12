@@ -47,9 +47,8 @@ pub struct UiActions {
     pub preset_dir: Option<String>,
     /// Persist dev-mode state.
     pub dev_mode: Option<bool>,
-    /// Persist beat-cut toggles.
+    /// Persist beat-cut toggle.
     pub hard_cuts: Option<bool>,
-    pub glitch_cuts: Option<bool>,
     /// Maximum internal render height in pixels (0 = Native).
     pub max_render_height: Option<u32>,
     /// ImGui color theme ID.
@@ -401,7 +400,6 @@ impl<S: Stage> Application<S> {
                 || actions.preset_dir.is_some()
                 || actions.dev_mode.is_some()
                 || actions.hard_cuts.is_some()
-                || actions.glitch_cuts.is_some()
                 || actions.max_render_height.is_some()
                 || actions.theme.is_some();
             if let Some(mode) = actions.vsync_mode {
@@ -428,9 +426,6 @@ impl<S: Stage> Application<S> {
             }
             if let Some(v) = actions.hard_cuts {
                 config.hard_cuts = v;
-            }
-            if let Some(v) = actions.glitch_cuts {
-                config.glitch_cuts = v;
             }
             if let Some(h) = actions.max_render_height {
                 config.max_render_height = h;

@@ -60,6 +60,19 @@ impl HotReloadHandler {
             return;
         }
 
+        // Ignore non-ShaderToy JSON files (e.g. pack validation manifests, app configs).
+        if changed_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            && let Ok(bytes) = std::fs::read(changed_path)
+            && !bytes.is_empty()
+            && crate::shaders::loader::detect_format(changed_path, &String::from_utf8_lossy(&bytes))
+                == crate::shaders::ShaderFormat::Unknown
+        {
+            return;
+        }
+
         if let Some(ref watch_file) = self.watch_file {
             let match_found = match (
                 std::fs::canonicalize(changed_path),

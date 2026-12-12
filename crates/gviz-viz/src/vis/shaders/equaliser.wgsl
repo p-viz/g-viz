@@ -55,10 +55,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let in_bar = local_x > 0.0 && local_x < bar_width && in.uv.y > bar_top;
 
     let center = bar_top + energy * 0.5;
-    let dist_to_bar = abs(in.uv.y - center) - energy * 0.5;
-    let glow = exp(-dist_to_bar * 80.0) * energy;
+    let dist_y = max(abs(in.uv.y - center) - energy * 0.5, 0.0);
+    let dist_x = max(max(-local_x, local_x - bar_width), 0.0);
+    let dist_to_bar = length(vec2<f32>(dist_x, dist_y));
+    let glow = exp(-dist_to_bar * 60.0) * energy * 0.55;
 
     let color = palette(f32(pixel_bar) / f32(BAR_COUNT - 1u));
-    let output = mix(vec3<f32>(0.0), color, f32(in_bar) + glow);
+    let intensity = clamp(f32(in_bar) + glow, 0.0, 1.0);
+    let output = mix(vec3<f32>(0.0), color, intensity);
     return vec4<f32>(output, 1.0);
 }

@@ -37,7 +37,7 @@ impl std::fmt::Display for PlayerError {
             PlayerError::NoInputDevice => write!(f, "no audio input device available"),
             PlayerError::LoopbackUnsupportedWsl => write!(
                 f,
-                "loopback capture is not supported on WSL — run natively on Windows/Linux, or use Media/Mic input"
+                "loopback capture is not supported on WSL - run natively on Windows/Linux, or use Media/Mic input"
             ),
             PlayerError::BuildStream(msg) => write!(f, "build stream error: {}", msg),
             PlayerError::PlayStream(msg) => write!(f, "play stream error: {}", msg),

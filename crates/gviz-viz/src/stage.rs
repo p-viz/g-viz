@@ -136,7 +136,6 @@ pub struct VizConfig {
     pub preset_interval_secs: u64,
     pub transition_speed: crate::renderer::TransitionSpeed,
     pub hard_cuts: bool,
-    pub glitch_cuts: bool,
     /// Maximum internal render height in pixels (0 = Native).
     pub max_render_height: u32,
 }
@@ -437,18 +436,9 @@ impl VizStage {
         let sampler = create_linear_sampler(&device);
         let (transition_pipeline, transition_bgl) = create_transition_pipeline(&device, format);
         let (blit_pipeline, blit_bgl) = create_blit_pipeline(&device, format);
-        let glitch_effect = if cfg.glitch_cuts {
-            let mut g = crate::vis::glitch::GlitchCutEffect::new();
-            g.init(&device, &render_config);
-            Some(Box::new(g) as Box<dyn VisualEffect>)
-        } else {
-            None
-        };
+        let glitch_effect = None;
 
-        // Beat-cut controller mirrors t-viz precedence: glitch > hard > off.
-        let beat_mode = if cfg.glitch_cuts {
-            BeatCutMode::GlitchCut
-        } else if cfg.hard_cuts {
+        let beat_mode = if cfg.hard_cuts {
             BeatCutMode::HardCut
         } else {
             BeatCutMode::Off
@@ -579,6 +569,7 @@ impl VizStage {
         let mut registry = EffectRegistry::new();
         registry.register_builtin("Equaliser Bars", PresetSource::BuiltInEqualiser);
         registry.register_builtin("Spectrogram", PresetSource::BuiltInSpectrogram);
+        registry.register_builtin("Oscilloscope", PresetSource::BuiltInOscilloscope);
         registry.set_dev_mode(dev_mode);
         registry.set_background_gpu_compile(background_gpu_compile);
 
