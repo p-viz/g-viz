@@ -83,8 +83,18 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test --workspace -- --test-threads=1
 
-      # Skip doctests on Windows: rustdoc launches merged doctest binaries from
-      # %TEMP% without SDL3.dll on PATH. Doctests still run on Ubuntu & macOS.
+      # Swatinem/rust-cache cleans top-level target/debug/SDL3.dll between runs,
+      # and rustdoc spawns doctests in %TEMP% without target/debug on PATH.
+      # Pre-build so sdl3-sys produces SDL3.dll (cold or warm cache), then add
+      # its directory to PATH before executing the full test + doctest suite.
       - name: cargo test (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --workspace --lib --bins --tests -- --test-threads=1
+        shell: pwsh
+        run: |
+          cargo test --workspace --no-run
+          $dll = Get-ChildItem -Path target\debug -Filter SDL3.dll -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dll) {
+            Write-Host "Adding SDL3.dll directory to PATH: $($dll.DirectoryName)"
+            $env:PATH = "$($dll.DirectoryName);$env:PATH"
+          }
+          cargo test --workspace -- --test-threads=1
