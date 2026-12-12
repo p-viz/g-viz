@@ -122,7 +122,9 @@ pub fn write_error_entry(
             )
         })?;
 
-    let log_path = exe_dir.join("shader-errors.log");
+    let data_dir = gviz_shell::config::app_data_dir(&exe_dir);
+    let _ = fs::create_dir_all(&data_dir);
+    let log_path = data_dir.join("shader-errors.log");
 
     // Truncate if log exceeds 1 MB to prevent silent disk fill
     if log_path.exists()
@@ -237,7 +239,9 @@ pub fn clear_error_log() -> std::io::Result<()> {
             )
         })?;
 
-    let log_path = exe_dir.join("shader-errors.log");
+    let data_dir = gviz_shell::config::app_data_dir(&exe_dir);
+    let _ = fs::create_dir_all(&data_dir);
+    let log_path = data_dir.join("shader-errors.log");
     fs::OpenOptions::new()
         .create(true)
         .write(true)

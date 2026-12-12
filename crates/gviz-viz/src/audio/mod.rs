@@ -1,4 +1,6 @@
 pub mod loader;
+#[cfg(target_os = "macos")]
+pub mod macos_loopback;
 pub mod player;
 pub mod scan;
 pub mod seek;

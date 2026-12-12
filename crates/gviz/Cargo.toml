@@ -24,9 +24,6 @@ dear-imgui-rs = { workspace = true }
 # Keyboard keycodes/modifiers for the t-viz-style shortcut map
 sdl3 = { workspace = true }
 
-# Native file/folder dialogs
-rfd = { workspace = true }
-
 # Error handling at the main boundary
 anyhow = { workspace = true }
 

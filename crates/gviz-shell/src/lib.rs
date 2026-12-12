@@ -11,6 +11,7 @@ pub use executor::block_on;
 
 pub mod app;
 pub mod config;
+pub mod dialog;
 pub mod error;
 pub mod logger;
 pub mod oneshot;

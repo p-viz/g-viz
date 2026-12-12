@@ -11,6 +11,7 @@
 //! reports [`UiActions`].
 
 use crate::config::Config;
+use crate::dialog::{self, DialogRequest};
 use crate::logger;
 use crate::renderer::Renderer;
 use crate::stage::Stage;
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 const WINDOW_TITLE: &str = "g-viz";
 
 /// Actions the UI layer requests back from the shell each frame.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct UiActions {
     /// Exit the main loop.
     pub quit: bool,
@@ -53,6 +54,8 @@ pub struct UiActions {
     pub max_render_height: Option<u32>,
     /// ImGui color theme ID.
     pub theme: Option<String>,
+    /// Request the shell to open a non-blocking native file/folder dialog.
+    pub dialog: Option<DialogRequest>,
 }
 
 /// UI drawing callback: receives the ImGui frame UI, delta seconds, the
@@ -138,7 +141,8 @@ impl<S: Stage> Application<S> {
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
-        let config_path = exe_dir.join("gviz.json");
+        let data_dir = crate::config::app_data_dir(&exe_dir);
+        let config_path = data_dir.join("gviz.json");
         let config = Config::load(&config_path).unwrap_or_else(|e| {
             logger::warning(format!("Config load failed ({e}); using defaults"));
             Config::default()
@@ -368,21 +372,25 @@ impl<S: Stage> Application<S> {
             config,
             config_path,
             draw_ui,
+            window,
             ..
         } = this;
 
         let renderer = renderer.as_mut().expect("renderer alive during run");
 
         let mut pending = None;
+        let mut pending_dialog = None;
         if let (Some(platform), Some(imgui), Some(wr)) =
             (platform.as_mut(), imgui.as_mut(), wgpu_renderer.as_ref())
         {
             let frame_ui = ui::begin_frame(platform, imgui, delta.as_secs_f32())?;
-            let actions = draw_ui(frame_ui, delta.as_secs_f32(), refresh_hz, config);
+            let mut actions = draw_ui(frame_ui, delta.as_secs_f32(), refresh_hz, config);
 
             if actions.quit {
                 return Ok(());
             }
+
+            pending_dialog = actions.dialog.take();
 
             // Live setting switches + persist off the render thread.
             let config_dirty = actions.vsync_mode.is_some()
@@ -442,6 +450,13 @@ impl<S: Stage> Application<S> {
             }
 
             pending = Some(ui::finish_frame(imgui, wr)?);
+        }
+
+        // Launch any requested native file/folder dialog on the main thread
+        // outside the ImGui frame scope (non-blocking sheet on macOS, background
+        // rfd thread on Windows/Linux).
+        if let Some(request) = pending_dialog {
+            dialog::show(window.as_ref(), request);
         }
 
         let wgpu_renderer_mut = wgpu_renderer.as_mut();

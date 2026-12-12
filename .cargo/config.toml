@@ -8,4 +8,5 @@ rustflags = [
 rustflags = [
     "-C", "link-arg=-Wl,-rpath,@executable_path",
     "-C", "link-arg=-Wl,-rpath,@executable_path/..",
+    "-C", "link-arg=-Wl,-rpath,@executable_path/../Frameworks",
 ]

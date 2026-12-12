@@ -47,5 +47,21 @@ tracing = { version = "0.1", features = ["log"] }
 # Shell (Stage trait)
 gviz-shell = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-audio = { version = "0.3", default-features = false, features = [
+    "std",
+    "AudioHardware",
+    "objc2",
+    "objc2-core-audio-types",
+    "objc2-foundation",
+] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = [
+    "std",
+    "CoreAudioBaseTypes",
+] }
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+
 [dev-dependencies]
 pollster = "0.4"

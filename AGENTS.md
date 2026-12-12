@@ -119,6 +119,8 @@ it current when lifting new code.
 - Live-tuned values (sensitivity, interval, transition speed) live in
   `StageSettings` and are re-read every frame in `sync_settings` — never
   snapshot them into construction-time config.
-- Native dialogs use `rfd` dispatched on background worker threads;
-  rendering and UI event polling continue uninterrupted without freezing or
-  triggering OS non-responsive popups.
+- Native dialogs live in `gviz-shell::dialog`: `SDL_ShowFileDialogWithProperties`
+  on the main thread on macOS (non-blocking Cocoa sheet attached to the SDL3
+  window) and background-thread `rfd` on Windows/Linux. Rendering and UI event
+  polling continue uninterrupted without freezing or triggering OS non-responsive
+  popups.

@@ -1,9 +1,10 @@
 //! Build script generating platform application icons from `pviz.jpg`:
 //! - Windows: multi-resolution PNG-in-ICO embedded directly into `g-viz.exe`
 //!   via `winresource` (Explorer, Taskbar, Alt-Tab, shortcuts).
-//! - macOS: multi-resolution `.icns` written to `OUT_DIR/g-viz.icns` and copied
-//!   next to the binary in `target/<profile>/g-viz.icns` for `.app` bundling
-//!   (runtime Dock/window icon is also set via SDL3).
+//! - macOS: multi-resolution `.icns` and `Info.plist` embedded into `g-viz`
+//!   (`__TEXT,__info_plist`) plus a ready-to-launch `target/<profile>/g-viz.app`
+//!   bundle so launching from Finder opens the GUI app directly without a
+//!   Terminal window (runtime Dock/window icon is also set via SDL3).
 //! - Linux / other Unix: 256×256 PNG written to `OUT_DIR/g-viz.png` and copied
 //!   next to the binary in `target/<profile>/g-viz.png` alongside a ready-to-use
 //!   `target/<profile>/g-viz.desktop` launcher (runtime X11/Wayland window icon
@@ -44,8 +45,21 @@ fn main() {
         "macos" => {
             let icns_path = out_dir.join("g-viz.icns");
             write_icns(&square, &icns_path).expect("failed to write g-viz.icns");
+            let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+            let plist_contents = render_info_plist(&version);
+            let plist_path = out_dir.join("Info.plist");
+            fs::write(&plist_path, &plist_contents).expect("failed to write Info.plist");
+
+            // Embed Info.plist in the `g-viz` Mach-O binary so even CLI launches
+            // carry bundle metadata and macOS TCC audio/mic usage descriptions.
+            println!(
+                "cargo:rustc-link-arg-bin=g-viz=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+                plist_path.display()
+            );
+
             if let Some(dir) = profile_dir {
                 let _ = fs::copy(&icns_path, dir.join("g-viz.icns"));
+                let _ = write_macos_app_bundle(&dir, &icns_path, &plist_contents);
             }
         }
         _ => {
@@ -70,6 +84,88 @@ fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
         .and_then(Path::parent)
         .map(Path::to_path_buf)
+}
+
+fn render_info_plist(version: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>g-viz</string>
+    <key>CFBundleExecutable</key>
+    <string>g-viz</string>
+    <key>CFBundleIconFile</key>
+    <string>g-viz.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.pviz.g-viz</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>g-viz</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{version}</string>
+    <key>CFBundleVersion</key>
+    <string>{version}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>g-viz captures system audio to drive real-time visualizations.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>g-viz captures microphone input to drive real-time visualizations.</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Create a ready-to-launch `target/<profile>/g-viz.app` bundle next to the
+/// binary so double-clicking in Finder launches the GUI without opening a
+/// Terminal window (matching Windows `windows_subsystem` and Linux `.desktop`).
+fn write_macos_app_bundle(
+    profile_dir: &Path,
+    icns_path: &Path,
+    plist_contents: &str,
+) -> std::io::Result<()> {
+    let contents_dir = profile_dir.join("g-viz.app").join("Contents");
+    let macos_dir = contents_dir.join("MacOS");
+    let frameworks_dir = contents_dir.join("Frameworks");
+    let resources_dir = contents_dir.join("Resources");
+
+    fs::create_dir_all(&macos_dir)?;
+    fs::create_dir_all(&frameworks_dir)?;
+    fs::create_dir_all(&resources_dir)?;
+
+    fs::write(contents_dir.join("Info.plist"), plist_contents)?;
+    fs::copy(icns_path, resources_dir.join("g-viz.icns"))?;
+
+    #[cfg(unix)]
+    {
+        replace_symlink(Path::new("../../../g-viz"), &macos_dir.join("g-viz"))?;
+        replace_symlink(
+            Path::new("../../../libSDL3.0.dylib"),
+            &frameworks_dir.join("libSDL3.0.dylib"),
+        )?;
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn replace_symlink(target: &Path, link_path: &Path) -> std::io::Result<()> {
+    if link_path.symlink_metadata().is_ok() {
+        fs::remove_file(link_path)?;
+    }
+    std::os::unix::fs::symlink(target, link_path)
 }
 
 fn write_desktop_entry(profile_dir: &Path, icon_path: &Path) -> std::io::Result<()> {

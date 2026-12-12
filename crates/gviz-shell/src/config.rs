@@ -129,6 +129,11 @@ impl Config {
 
     /// Save settings to `path`, pretty-printed with a 4-space indent.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
         let file = std::fs::File::create(path)?;
         let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
         let mut serializer = serde_json::Serializer::with_formatter(file, formatter);
@@ -155,6 +160,45 @@ impl Config {
             }
         }
     }
+}
+
+/// Return true when `dir` is the `Contents/MacOS` directory of a macOS `.app` bundle.
+pub fn is_macos_app_bundle_dir(dir: &Path) -> bool {
+    let mut comps = dir.components().rev();
+    let Some(last) = comps.next() else {
+        return false;
+    };
+    let Some(second) = comps.next() else {
+        return false;
+    };
+    let Some(third) = comps.next() else {
+        return false;
+    };
+    last.as_os_str() == "MacOS"
+        && second.as_os_str() == "Contents"
+        && third
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| name.ends_with(".app"))
+}
+
+/// Resolve the writable directory for `gviz.json` and logs.
+///
+/// When launched from inside a standalone macOS `.app` bundle
+/// (`*.app/Contents/MacOS`), stores user data in
+/// `~/Library/Application Support/g-viz` so read-only `/Applications` installs
+/// and code signatures stay intact. Otherwise uses `exe_dir` directly.
+pub fn app_data_dir(exe_dir: &Path) -> std::path::PathBuf {
+    if cfg!(target_os = "macos")
+        && is_macos_app_bundle_dir(exe_dir)
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("g-viz");
+    }
+    exe_dir.to_path_buf()
 }
 
 #[cfg(test)]
@@ -288,5 +332,18 @@ mod tests {
         let p = temp_path("from-text");
         fs::write(&p, text).unwrap();
         p
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_dir() {
+        assert!(is_macos_app_bundle_dir(Path::new(
+            "/Applications/g-viz.app/Contents/MacOS"
+        )));
+        assert!(!is_macos_app_bundle_dir(Path::new(
+            "/Users/m1/Projects/g-viz/target/release"
+        )));
+        assert!(!is_macos_app_bundle_dir(Path::new(
+            "/tmp/not-a-bundle/Contents/MacOS"
+        )));
     }
 }

@@ -18,6 +18,8 @@ use crate::fft::eq_bins::FFT_SIZE;
 pub enum PlayerError {
     /// No audio output device available.
     NoDevice,
+    /// No audio input (microphone) device available.
+    NoInputDevice,
     /// Failed to build audio stream.
     BuildStream(String),
     /// Failed to play stream.
@@ -30,6 +32,7 @@ impl std::fmt::Display for PlayerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PlayerError::NoDevice => write!(f, "no audio output device available"),
+            PlayerError::NoInputDevice => write!(f, "no audio input device available"),
             PlayerError::BuildStream(msg) => write!(f, "build stream error: {}", msg),
             PlayerError::PlayStream(msg) => write!(f, "play stream error: {}", msg),
             PlayerError::Config(msg) => write!(f, "config error: {}", msg),
@@ -65,9 +68,11 @@ pub struct AudioPlayer {
     volume: Arc<AtomicU32>,
     parec_child: Option<std::process::Child>,
     loopback_handle: Option<thread::JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    macos_tap: Option<crate::audio::macos_loopback::MacosProcessTap>,
 }
 
-fn preprocess_samples(samples: &mut [f32]) {
+pub(crate) fn preprocess_samples(samples: &mut [f32]) {
     if samples.is_empty() {
         return;
     }
@@ -118,6 +123,8 @@ impl AudioPlayer {
             volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             parec_child: None,
             loopback_handle: None,
+            #[cfg(target_os = "macos")]
+            macos_tap: None,
         }
     }
 
@@ -166,6 +173,8 @@ impl AudioPlayer {
             volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             parec_child: None,
             loopback_handle: None,
+            #[cfg(target_os = "macos")]
+            macos_tap: None,
         })
     }
 
@@ -187,49 +196,96 @@ impl AudioPlayer {
 
     /// Start loopback capture from the default output device.
     ///
-    /// On Linux (PulseAudio/PipeWire) this uses `pactl` to find the monitor source
-    /// for the default output sink and `parec` to capture from it. On Windows, WASAPI
-    /// loopback is used by building a cpal input stream directly on the output device.
+    /// - Linux (PulseAudio/PipeWire): uses `pactl` + `parec` on the default sink's monitor source.
+    /// - macOS: uses native CoreAudio Process Tap (`AudioHardwareCreateProcessTap`, macOS 14.2+),
+    ///   falling back to a virtual loopback input driver (e.g. BlackHole) if unavailable or denied.
+    /// - Windows: builds a cpal WASAPI loopback input stream directly on the default output device.
     pub fn start_loopback(&mut self) -> Result<(), PlayerError> {
         let host = cpal::default_host();
-        let output_device = host.default_output_device().ok_or(PlayerError::NoDevice)?;
 
-        let output_name = output_device
-            .description()
-            .map(|d| d.to_string())
-            .unwrap_or_else(|_| "<unknown>".to_string());
-
-        tracing::info!(
-            "Starting loopback capture from default output device: {}",
-            output_name
-        );
-
-        // Linux: use PulseAudio/PipeWire monitor source via parec.
-        // On WSL, Windows host loopback is unsupported due to virtualization limitations.
-        #[cfg(target_os = "linux")]
+        #[cfg(target_os = "macos")]
         {
-            if Self::is_wsl() {
-                Err(PlayerError::Config(
-                    "Loopback capture is not supported on WSL due to virtualization limitations. \
-                     Please run g-viz natively on Windows or native Linux, or use Mic input."
-                        .to_string(),
-                ))
-            } else {
-                let config = output_device
-                    .default_output_config()
-                    .map(|c| {
-                        let cfg: cpal::StreamConfig = c.into();
-                        cfg
-                    })
-                    .map_err(|e| PlayerError::BuildStream(e.to_string()))?;
-
-                self.start_linux_loopback(config.sample_rate, config.channels)
-            }
+            self.start_macos_loopback(&host)
         }
 
-        // Windows/macOS: build input stream directly on output device.
-        #[cfg(not(target_os = "linux"))]
-        self.try_loopback_on_device(&output_device)
+        #[cfg(not(target_os = "macos"))]
+        {
+            let output_device = host.default_output_device().ok_or(PlayerError::NoDevice)?;
+
+            let output_name = output_device
+                .description()
+                .map(|d| d.to_string())
+                .unwrap_or_else(|_| "<unknown>".to_string());
+
+            tracing::info!(
+                "Starting loopback capture from default output device: {}",
+                output_name
+            );
+
+            // Linux: use PulseAudio/PipeWire monitor source via parec.
+            // On WSL, Windows host loopback is unsupported due to virtualization limitations.
+            #[cfg(target_os = "linux")]
+            {
+                if Self::is_wsl() {
+                    Err(PlayerError::Config(
+                        "Loopback capture is not supported on WSL due to virtualization limitations. \
+                         Please run g-viz natively on Windows or native Linux, or use Mic input."
+                            .to_string(),
+                    ))
+                } else {
+                    let config = output_device
+                        .default_output_config()
+                        .map(|c| {
+                            let cfg: cpal::StreamConfig = c.into();
+                            cfg
+                        })
+                        .map_err(|e| PlayerError::BuildStream(e.to_string()))?;
+
+                    self.start_linux_loopback(config.sample_rate, config.channels)
+                }
+            }
+
+            // Windows: build WASAPI loopback input stream directly on output device.
+            #[cfg(not(target_os = "linux"))]
+            self.try_loopback_on_device(&output_device)
+        }
+    }
+
+    /// macOS system audio loopback via CoreAudio Process Tap (macOS 14.2+),
+    /// with graceful fallback to virtual loopback drivers (e.g. BlackHole).
+    #[cfg(target_os = "macos")]
+    fn start_macos_loopback(&mut self, host: &cpal::Host) -> Result<(), PlayerError> {
+        use crate::audio::macos_loopback::{
+            MacosProcessTap, find_virtual_loopback_input_device, permission_help_message,
+        };
+
+        tracing::info!("Starting macOS native system audio loopback (CoreAudio Process Tap)");
+        match MacosProcessTap::start(self.fft_prod.clone()) {
+            Ok(tap) => {
+                self.sample_rate = tap.sample_rate();
+                self.channels = tap.channels();
+                self.macos_tap = Some(tap);
+                self.is_playing = true;
+                self.is_paused = false;
+                Ok(())
+            }
+            Err(tap_err) => {
+                tracing::warn!(
+                    "Native macOS Process Tap unavailable ({}); checking for virtual loopback driver",
+                    tap_err
+                );
+                if let Some((dev, name)) = find_virtual_loopback_input_device(host) {
+                    tracing::info!(
+                        "Falling back to macOS virtual loopback input device: {}",
+                        name
+                    );
+                    return self.try_loopback_on_device(&dev);
+                }
+                Err(PlayerError::Config(permission_help_message(
+                    &tap_err, "g-viz",
+                )))
+            }
+        }
     }
 
     /// Start microphone input capture from the default input device.
@@ -239,7 +295,9 @@ impl AudioPlayer {
     /// input stream on the default input device.
     pub fn start_mic_input(&mut self) -> Result<(), PlayerError> {
         let host = cpal::default_host();
-        let input_device = host.default_input_device().ok_or(PlayerError::NoDevice)?;
+        let input_device = host
+            .default_input_device()
+            .ok_or(PlayerError::NoInputDevice)?;
 
         let input_name = input_device
             .description()
@@ -1020,6 +1078,12 @@ impl AudioPlayer {
         }
         self.stream = None;
 
+        // Tear down macOS CoreAudio Process Tap (if active)
+        #[cfg(target_os = "macos")]
+        {
+            self.macos_tap = None;
+        }
+
         // Kill parec process (Linux loopback) and join reader thread
         if let Some(mut child) = self.parec_child.take() {
             let _ = child.kill();
@@ -1451,6 +1515,7 @@ mod tests {
                     matches!(
                         e,
                         PlayerError::NoDevice
+                            | PlayerError::NoInputDevice
                             | PlayerError::BuildStream(_)
                             | PlayerError::PlayStream(_)
                             | PlayerError::Config(_)
@@ -1460,6 +1525,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_player_error_display_distinguishes_input_and_output() {
+        assert_eq!(
+            PlayerError::NoDevice.to_string(),
+            "no audio output device available"
+        );
+        assert_eq!(
+            PlayerError::NoInputDevice.to_string(),
+            "no audio input device available"
+        );
     }
 
     #[test]

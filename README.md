@@ -86,6 +86,11 @@ cargo fmt --all -- --check
 
 On Windows, the cargo-built `SDL3.dll` is placed next to the `g-viz.exe` binary by the `sdl3` build script automatically.
 
+### macOS Support
+
+- **Launching without a Terminal window:** `cargo build --release` generates a ready-to-launch `target/release/g-viz.app` bundle next to `target/release/g-viz` (matching `g-viz.desktop` on Linux). Double-click `g-viz.app` in Finder — or build a self-contained bundle for `/Applications` via `./scripts/bundle-macos.sh` (`dist/g-viz.app`) — to launch directly as a GUI app without opening Terminal.
+- **System audio loopback:** Uses native CoreAudio Process Tap (`AudioHardwareCreateProcessTap`) on macOS 14.2+. Grant **System Settings → Privacy & Security → Screen & System Audio Recording** when prompted (and restart `g-viz` if audio stays silent). On older macOS releases or if permission is denied, `g-viz` automatically falls back to a virtual loopback input driver such as BlackHole if installed.
+
 ### WSL3 / WSLg Support
 
 `g-viz` runs on WSL3/WSLg with native dialogs, audio playback/mic capture, and hardware GPU acceleration via Mesa's `d3d12` OpenGL driver:

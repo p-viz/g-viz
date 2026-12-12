@@ -14,10 +14,10 @@ use anyhow::Result;
 use dear_imgui_rs::{Condition, Ui, WindowFlags};
 use gviz_shell::app::{Application, KeyActions, UiActions};
 use gviz_shell::config::Config;
+use gviz_shell::dialog::{DialogFilter, DialogRequest};
 use gviz_shell::logger::{self, LogLevel};
 use gviz_viz::audio::{AudioEngine, scan};
 use gviz_viz::stage::{PlaybackStatus, Source, StageCommands, StageLinks, StageSettings, VizStage};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,44 +26,6 @@ mod keys;
 
 /// Seek step for `[` / `]` (t-viz AUDIO-04 parity).
 const SEEK_STEP_SECS: f64 = 5.0;
-
-/// Guards against opening multiple native file dialogs simultaneously.
-static DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-struct DialogGuard;
-
-impl Drop for DialogGuard {
-    fn drop(&mut self) {
-        DIALOG_ACTIVE.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Dispatches a native file dialog on a background worker thread so the main
-/// SDL/render loop continues uninterrupted (preventing UI freezes and OS
-/// non-responsive prompts).
-fn spawn_dialog<F>(f: F)
-where
-    F: FnOnce() + Send + 'static,
-{
-    if DIALOG_ACTIVE
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        logger::debug("File dialog already active; ignoring request");
-        return;
-    }
-
-    if let Err(e) = std::thread::Builder::new()
-        .name("gviz-file-dialog".to_string())
-        .spawn(move || {
-            let _guard = DialogGuard;
-            f();
-        })
-    {
-        logger::error(format!("Failed to spawn file dialog thread: {e}"));
-        DIALOG_ACTIVE.store(false, Ordering::SeqCst);
-    }
-}
 
 /// UI layout visibility modes cycled with `i` / `I`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -452,7 +414,9 @@ fn main() -> Result<()> {
                     [vol_w, inner_h],
                 );
             } else if state.sensitivity_anim > 0.001 {
-                let pill_w = (disp_w * 0.28).max(260.0);
+                let text_w = ui.calc_text_size(&state.sensitivity_label)[0];
+                let max_w = (disp_w - margin * 2.0).max(260.0);
+                let pill_w = (text_w + 40.0).max(disp_w * 0.28).clamp(260.0, max_w);
                 let pill_x = (disp_w - pill_w) * 0.5;
                 let pill_y = panel_top + panel_h - inner_h;
                 draw_status_indicator(
@@ -466,6 +430,7 @@ fn main() -> Result<()> {
             }
 
             // Media & Presets element ("g-viz") animates from left edge
+            let mut status_notice: Option<String> = None;
             if state.media_presets_anim > 0.001 {
                 let eased = ease_out_cubic(state.media_presets_anim);
                 let target_x = margin;
@@ -477,9 +442,16 @@ fn main() -> Result<()> {
                     &draw_overlay,
                     &status_snapshot,
                     palette,
+                    &mut actions,
+                    &mut status_notice,
                     [pos_x, panel_top],
                     [panel_w, panel_h],
                 );
+            }
+            if let Some(msg) = status_notice {
+                state.sensitivity_label = msg;
+                state.sensitivity_timer = 3.0;
+                state.volume_timer = 0.0;
             }
 
             // Settings element animates from right edge
@@ -846,12 +818,15 @@ fn draw_status_indicator(
 // Combined Media & Presets window ("g-viz")
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_media_presets_window(
     ui: &Ui,
     shared: &Shared,
     overlay: &Arc<Mutex<OverlayState>>,
     status: &PlaybackStatus,
     palette: &gviz_shell::ui::ThemePalette,
+    actions: &mut UiActions,
+    status_notice: &mut Option<String>,
     pos: [f32; 2],
     size: [f32; 2],
 ) {
@@ -928,7 +903,15 @@ fn draw_media_presets_window(
                             };
                         }
                     }
-                    Err(e) => logger::error(format!("Loopback failed: {e}")),
+                    Err(e) => {
+                        logger::error(format!("Loopback failed: {e}"));
+                        *status_notice = Some(match e {
+                            gviz_viz::audio::PlayerError::NoDevice => {
+                                "Loopback unavailable: no audio output device".to_string()
+                            }
+                            _ => "Loopback unavailable — see Debug Log Console".to_string(),
+                        });
+                    }
                 }
             }
             ui.same_line();
@@ -961,7 +944,10 @@ fn draw_media_presets_window(
                             };
                         }
                     }
-                    Err(e) => logger::error(format!("Mic input failed: {e}")),
+                    Err(e) => {
+                        logger::error(format!("Mic input failed: {e}"));
+                        *status_notice = Some(format!("Mic unavailable: {e}"));
+                    }
                 }
             }
 
@@ -977,18 +963,16 @@ fn draw_media_presets_window(
 
                 if ui.button_with_size("Load File##media", [btn_w2, 0.0]) {
                     let shared = shared.clone();
-                    spawn_dialog(move || {
-                        let picked = rfd::FileDialog::new()
-                            .add_filter(
-                                "Media (audio / playlist)",
-                                &[
-                                    "mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac", "mod", "xm",
-                                    "s3m", "it", "sid", "m3u",
-                                ],
-                            )
-                            .set_title("Load media or playlist")
-                            .pick_file();
-                        match picked {
+                    actions.dialog = Some(DialogRequest::open_file(
+                        "Load media or playlist",
+                        vec![DialogFilter::new(
+                            "Media (audio / playlist)",
+                            &[
+                                "mp3", "flac", "wav", "ogg", "m4a", "mp4", "aac", "mod", "xm",
+                                "s3m", "it", "sid", "m3u",
+                            ],
+                        )],
+                        move |picked| match picked {
                             Some(path) => {
                                 let path_str = path.to_string_lossy().to_string();
                                 if path
@@ -1013,17 +997,15 @@ fn draw_media_presets_window(
                                 }
                             }
                             None => logger::debug("Load cancelled"),
-                        }
-                    });
+                        },
+                    ));
                 }
                 ui.same_line();
                 if ui.button_with_size("Load Folder##media", [btn_w2, 0.0]) {
                     let shared = shared.clone();
-                    spawn_dialog(move || {
-                        let picked = rfd::FileDialog::new()
-                            .set_title("Load folder of media")
-                            .pick_folder();
-                        match picked {
+                    actions.dialog = Some(DialogRequest::open_folder(
+                        "Load folder of media",
+                        move |picked| match picked {
                             Some(dir) => {
                                 let files = scan::scan_audio_files(&dir, true);
                                 if files.is_empty() {
@@ -1040,8 +1022,8 @@ fn draw_media_presets_window(
                                 }
                             }
                             None => logger::debug("Load Folder cancelled"),
-                        }
-                    });
+                        },
+                    ));
                 }
 
                 // Transport row: Play/Pause, Stop, Prev, Next
@@ -1163,30 +1145,29 @@ fn draw_media_presets_window(
 
             if ui.button_with_size("Open File##presets", [btn_w2, 0.0]) {
                 let shared = shared.clone();
-                spawn_dialog(move || {
-                    let picked = rfd::FileDialog::new()
-                        .add_filter("Presets", &["wgsl", "fs", "json", "milk", "zip"])
-                        .set_title("Open preset file")
-                        .pick_file();
-                    match picked {
+                actions.dialog = Some(DialogRequest::open_file(
+                    "Open preset file",
+                    vec![DialogFilter::new(
+                        "Presets",
+                        &["wgsl", "fs", "json", "milk", "zip"],
+                    )],
+                    move |picked| match picked {
                         Some(path) => {
                             if let Ok(mut c) = shared.commands.lock() {
                                 c.presets_add = Some(vec![path]);
                             }
                         }
                         None => logger::debug("Open Preset cancelled"),
-                    }
-                });
+                    },
+                ));
             }
             ui.same_line();
             if ui.button_with_size("Open Folder##presets", [btn_w2, 0.0]) {
                 let shared = shared.clone();
                 let overlay = Arc::clone(overlay);
-                spawn_dialog(move || {
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Open preset folder")
-                        .pick_folder();
-                    match picked {
+                actions.dialog = Some(DialogRequest::open_folder(
+                    "Open preset folder",
+                    move |picked| match picked {
                         Some(dir) => {
                             let dir_str = dir.to_string_lossy().to_string();
                             if let Ok(mut c) = shared.commands.lock() {
@@ -1197,8 +1178,8 @@ fn draw_media_presets_window(
                             }
                         }
                         None => logger::debug("Open Folder cancelled"),
-                    }
-                });
+                    },
+                ));
             }
 
             let active_str = format!(
@@ -1478,16 +1459,16 @@ fn draw_settings_window(
             }
 
             if ui.button_with_size("SID Songlengths DB", [avail_w, 0.0]) {
-                spawn_dialog(move || {
-                    let picked = rfd::FileDialog::new()
-                        .add_filter("Songlengths", &["txt", "dat"])
-                        .set_title("HVSC Songlengths database")
-                        .pick_file();
-                    if let Some(path) = picked {
-                        gviz_viz::audio::set_custom_songlengths_path(path);
-                        logger::info("SID songlengths database path set");
-                    }
-                });
+                actions.dialog = Some(DialogRequest::open_file(
+                    "HVSC Songlengths database",
+                    vec![DialogFilter::new("Songlengths", &["txt", "dat"])],
+                    move |picked| {
+                        if let Some(path) = picked {
+                            gviz_viz::audio::set_custom_songlengths_path(path);
+                            logger::info("SID songlengths database path set");
+                        }
+                    },
+                ));
             }
 
             ui.spacing();
